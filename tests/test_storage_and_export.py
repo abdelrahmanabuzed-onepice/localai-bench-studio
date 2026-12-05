@@ -1,0 +1,88 @@
+"""Tests for SQLite WAL persistence and Markdown/JSON report exporting."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from localai_bench.exporter import export_json, export_markdown, write_export
+from localai_bench.redact import REDACTED_IP, REDACTED_SECRET
+from localai_bench.storage import BenchmarkStore
+
+
+def test_sqlite_wal_and_crud(tmp_path: Path):
+    db_file = tmp_path / "studio.sqlite"
+    store = BenchmarkStore(db_path=db_file, seed_defaults=True)
+
+    pragmas = store.get_pragmas()
+    assert pragmas["journal_mode"].lower() == "wal"
+    assert pragmas["busy_timeout"] == 5000
+
+    eps = store.list_endpoints()
+    assert len(eps) == 2
+
+    added = store.upsert_endpoint("Custom Node", "openai", "http://alice:pw@127.0.0.1:9000/")
+    assert added["base_url"] == "http://127.0.0.1:9000"
+    assert "alice" not in added["base_url"]
+
+    run_id = store.save_run(
+        title="Persistence Test 8.8.8.8",
+        system_snapshot={"os": "Windows", "python_version": "3.9.6", "cpu_count_logical": 8},
+        config={"api_key": "sk-supersecret12345678"},
+        results=[
+            {
+                "provider": "ollama",
+                "endpoint_url": "http://user:pass@127.0.0.1:11434",
+                "model": "llama3.2:latest",
+                "prompt_id": "p1",
+                "prompt_label": "Check",
+                "prompt_text": "Ping 8.8.8.8 with token=tok12345",
+                "output_text": "Reply from 127.0.0.1 avoiding 203.0.113.5",
+                "ttft_ms": 12.5,
+                "total_ms": 100.0,
+                "tokens_out": 20,
+                "tokens_per_sec": 200.0,
+                "chars_per_sec": 450.0,
+                "token_source": "reported",
+                "status": "ok",
+                "error": None,
+            }
+        ],
+    )
+
+    runs = store.list_runs()
+    assert len(runs) == 1
+    assert runs[0]["id"] == run_id
+
+    loaded = store.get_run(run_id)
+    assert loaded is not None
+    assert loaded["config"]["api_key"] == REDACTED_SECRET
+    res = loaded["results"][0]
+    assert res["endpoint_url"] == "http://127.0.0.1:11434"
+    assert "8.8.8.8" not in res["prompt_text"]
+    assert "203.0.113.5" not in res["output_text"]
+    assert "127.0.0.1" in res["output_text"]
+    assert REDACTED_IP in res["output_text"]
+
+    # Export JSON and Markdown with redaction check
+    json_str = export_json(loaded)
+    parsed = json.loads(json_str)
+    assert parsed["id"] == run_id
+    assert "comparison" in parsed
+    assert "8.8.8.8" not in json_str
+    assert "tok12345" not in json_str
+
+    md_str = export_markdown(loaded)
+    assert "# Persistence Test [REDACTED-IP]" in md_str
+    assert "llama3.2:latest" in md_str
+    assert "203.0.113.5" not in md_str
+    assert "127.0.0.1" in md_str
+
+    md_path = write_export(loaded, tmp_path / "out" / "report.md", fmt="markdown")
+    json_path = write_export(loaded, tmp_path / "out" / "report.json", fmt="json")
+    assert md_path.read_text(encoding="utf-8") == md_str
+    assert json_path.read_text(encoding="utf-8") == json_str
+
+    assert store.delete_run(run_id) is True
+    assert store.get_run(run_id) is None
+    assert store.delete_endpoint(added["id"]) is True

@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LocalAI Bench Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="hud-header">
+      <div class="brand-block">
+        <div class="brand-emblem">AI</div>
+        <div>
+          <h1>LocalAI Bench Studio</h1>
+          <p class="subtitle">Obsidian &amp; Gold Local AI Command Center — Ollama &amp; llama.cpp / OpenAI</p>
+        </div>
+      </div>
+
+      <div class="telemetry-strip" id="system-telemetry">
+        <span class="pill">OS: <strong id="sys-os">--</strong></span>
+        <span class="pill">CPU: <strong id="sys-cpu">--</strong></span>
+        <span class="pill">RAM: <strong id="sys-ram">--</strong></span>
+        <button id="btn-probe-all" class="btn btn-gold" type="button">Probe Endpoints</button>
+      </div>
+    </header>
+
+    <main class="grid-layout">
+      <!-- Left Column: Endpoints + History -->
+      <section class="panel-stack">
+        <section class="card">
+          <div class="card-header">
+            <h2>Endpoint Discovery &amp; Models</h2>
+            <span class="badge-gold" id="selected-count">0 targets selected</span>
+          </div>
+
+          <div id="endpoints-list" class="endpoints-list"></div>
+
+          <form id="add-endpoint-form" class="inline-form">
+            <input id="ep-name" type="text" placeholder="Endpoint name (e.g. Local vLLM)" required />
+            <select id="ep-provider">
+              <option value="ollama">Ollama (/api/tags)</option>
+              <option value="openai">OpenAI / llama.cpp (/v1/models)</option>
+            </select>
+            <input id="ep-url" type="url" placeholder="http://127.0.0.1:11434" required />
+            <button type="submit" class="btn btn-outline">Add Endpoint</button>
+          </form>
+
+          <div class="manual-target">
+            <label for="manual-model">Manual Target Override (optional)</label>
+            <div class="manual-row">
+              <select id="manual-provider">
+                <option value="ollama">ollama</option>
+                <option value="openai">openai</option>
+              </select>
+              <input id="manual-url" type="text" value="http://127.0.0.1:11434" placeholder="Base URL" />
+              <input id="manual-model" type="text" placeholder="model:tag (e.g. llama3.2:latest)" />
+              <button id="btn-add-manual" type="button" class="btn btn-outline">Add</button>
+            </div>
+          </div>
+
+          <div id="selected-targets" class="selected-targets"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>Saved Run History (SQLite WAL)</h2>
+            <button id="btn-refresh-history" class="btn btn-ghost" type="button">Refresh</button>
+          </div>
+          <div id="history-list" class="history-list">
+            <p class="muted">No saved benchmark runs yet.</p>
+          </div>
+        </section>
+      </section>
+
+      <!-- Right Column: Prompt Studio + Comparison Matrix -->
+      <section class="panel-stack">
+        <section class="card">
+          <div class="card-header">
+            <h2>Prompt Studio &amp; Runner</h2>
+            <div class="run-controls">
+              <button id="btn-add-prompt" class="btn btn-outline" type="button">+ Add Prompt</button>
+              <button id="btn-run-bench" class="btn btn-gold" type="button">Run Benchmark</button>
+            </div>
+          </div>
+
+          <div class="run-meta-grid">
+            <div>
+              <label for="run-title">Run Title</label>
+              <input id="run-title" type="text" value="Local Model Showdown" />
+            </div>
+            <div>
+              <label for="run-temp">Temperature</label>
+              <input id="run-temp" type="number" min="0" max="2" step="0.1" value="0.2" />
+            </div>
+            <div>
+              <label for="run-max-tokens">Max Tokens</label>
+              <input id="run-max-tokens" type="number" min="1" max="8192" step="16" value="256" />
+            </div>
+          </div>
+
+          <div id="prompts-container" class="prompts-container"></div>
+          <div id="bench-status" class="status-banner" aria-live="polite"></div>
+        </section>
+
+        <section class="card" id="results-card">
+          <div class="card-header">
+            <h2>Side-by-Side Comparison Matrix</h2>
+            <div class="export-actions">
+              <button id="btn-export-md" class="btn btn-outline" type="button" disabled>Export Markdown</button>
+              <button id="btn-export-json" class="btn btn-outline" type="button" disabled>Export JSON</button>
+            </div>
+          </div>
+
+          <div id="summary-section" class="summary-section">
+            <p class="muted">Select one or more models and run a benchmark to inspect TTFT, tokens/sec, and side-by-side outputs.</p>
+          </div>
+
+          <div id="matrix-section" class="matrix-section"></div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
