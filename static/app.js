@@ -50,8 +50,12 @@
     return resp.json();
   }
 
+  function normalizeBaseUrl(url) {
+    return String(url || "").trim().replace(/\/+$/, "");
+  }
+
   function targetKey(t) {
-    return `${t.provider}::${t.base_url}::${t.model}`;
+    return `${t.provider}::${normalizeBaseUrl(t.base_url)}::${t.model}`;
   }
 
   function toggleTarget(target) {
@@ -133,8 +137,9 @@
         delEp.addEventListener("click", async () => {
           try {
             await api(`/api/endpoints/${ep.id}`, { method: "DELETE" });
+            const epBase = normalizeBaseUrl(ep.base_url);
             state.selectedTargets = state.selectedTargets.filter(
-              (t) => !(t.provider === ep.provider && t.base_url === ep.base_url)
+              (t) => !(t.provider === ep.provider && normalizeBaseUrl(t.base_url) === epBase)
             );
             renderSelectedTargets();
             await probeAll();
@@ -411,6 +416,7 @@
         try {
           const full = await api(`/api/runs/${r.id}`);
           renderRun(full);
+          els.benchStatus.textContent = `Loaded run #${r.id} (${(full.results || []).length} result(s)).`;
         } catch (err) {
           els.benchStatus.textContent = `Failed to load run #${r.id}: ${err.message}`;
         }
@@ -430,6 +436,7 @@
             els.summarySection.innerHTML = '<p class="muted">Run deleted. Select another run or execute a new benchmark.</p>';
             els.matrixSection.innerHTML = "";
           }
+          els.benchStatus.textContent = `Deleted run #${r.id}.`;
           await loadHistory();
         } catch (err) {
           els.benchStatus.textContent = `Failed to delete run #${r.id}: ${err.message}`;
@@ -479,7 +486,7 @@
 
   els.btnAddManual.addEventListener("click", () => {
     const model = els.manualModel.value.trim();
-    const base_url = els.manualUrl.value.trim();
+    const base_url = normalizeBaseUrl(els.manualUrl.value);
     if (!model || !base_url) return;
     addTarget({ provider: els.manualProvider.value, base_url, model });
     els.manualModel.value = "";

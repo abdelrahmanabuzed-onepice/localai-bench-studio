@@ -113,7 +113,7 @@ h2 {
 
 @media (max-width: 1040px) {
   .grid-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -235,9 +235,16 @@ label {
 
 .endpoint-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.endpoint-top strong,
+.matrix-cell strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .endpoint-meta {
@@ -326,6 +333,8 @@ label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   background: var(--accent-gold-soft);
   border: 1px solid var(--accent-gold-border);
   color: var(--accent-gold);
@@ -369,6 +378,10 @@ label {
   margin-bottom: 8px;
 }
 
+.prompt-item-head input {
+  min-width: 0;
+}
+
 .prompt-item textarea {
   min-height: 70px;
   resize: vertical;
@@ -377,6 +390,7 @@ label {
 .run-controls,
 .export-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -431,7 +445,7 @@ label {
 
 .matrix-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
   gap: 12px;
   margin-top: 10px;
 }
@@ -491,16 +505,20 @@ label {
 .history-info {
   cursor: pointer;
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .history-title {
   font-size: 0.88rem;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .history-sub {
   font-size: 0.76rem;
   color: var(--text-muted);
+  overflow-wrap: anywhere;
 }
 
 .muted {
