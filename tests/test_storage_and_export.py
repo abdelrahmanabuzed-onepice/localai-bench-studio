@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from localai_bench.exporter import export_json, export_markdown, write_export
+from localai_bench.exporter import compare_runs, export_csv, export_json, export_markdown, write_export
 from localai_bench.redact import REDACTED_IP, REDACTED_SECRET
 from localai_bench.storage import BenchmarkStore
 
@@ -80,8 +80,16 @@ def test_sqlite_wal_and_crud(tmp_path: Path):
 
     md_path = write_export(loaded, tmp_path / "out" / "report.md", fmt="markdown")
     json_path = write_export(loaded, tmp_path / "out" / "report.json", fmt="json")
+    csv_path = write_export(loaded, tmp_path / "out" / "report.csv", fmt="csv")
     assert md_path.read_text(encoding="utf-8") == md_str
     assert json_path.read_text(encoding="utf-8") == json_str
+    csv_str = csv_path.read_text(encoding="utf-8")
+    assert "tokens_per_sec" in csv_str
+    assert "llama3.2:latest" in csv_str
+    assert "203.0.113.5" not in csv_str
+
+    diff = compare_runs(loaded, loaded)
+    assert diff["models"][0]["tps_delta_pct"] == 0.0
 
     assert store.delete_run(run_id) is True
     assert store.get_run(run_id) is None

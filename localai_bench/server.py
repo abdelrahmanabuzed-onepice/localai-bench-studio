@@ -28,7 +28,7 @@ from .config import (
     STATIC_DIR,
     TEMPLATES_DIR,
 )
-from .exporter import export_json, export_markdown
+from .exporter import compare_runs, export_csv, export_json, export_markdown
 from .redact import install_redact_logging, redact_text, sanitize_data
 from .storage import BenchmarkStore
 from .system_info import get_system_snapshot
@@ -186,6 +186,17 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
     def list_runs(limit: int = Query(default=25, ge=1, le=200)) -> Dict[str, Any]:
         return {"runs": store.list_runs(limit=limit)}
 
+    @app.get("/api/runs/compare")
+    def compare_benchmark_runs(
+        baseline_id: int = Query(..., ge=1),
+        candidate_id: int = Query(..., ge=1),
+    ) -> Dict[str, Any]:
+        base = store.get_run(baseline_id)
+        cand = store.get_run(candidate_id)
+        if base is None or cand is None:
+            raise HTTPException(status_code=404, detail="Baseline or candidate benchmark run not found")
+        return compare_runs(base, cand)
+
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: int) -> Dict[str, Any]:
         run_data = store.get_run(run_id)
@@ -204,7 +215,7 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
     @app.get("/api/runs/{run_id}/export")
     def export_run(
         run_id: int,
-        format: str = Query(default="json", pattern="^(json|markdown|md)$"),
+        format: str = Query(default="json", pattern="^(json|markdown|md|csv)$"),
         download: bool = Query(default=False),
     ) -> Response:
         run_data = store.get_run(run_id)
@@ -215,6 +226,10 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
             body = export_json(run_data)
             media_type = "application/json; charset=utf-8"
             ext = "json"
+        elif fmt_norm == "csv":
+            body = export_csv(run_data)
+            media_type = "text/csv; charset=utf-8"
+            ext = "csv"
         else:
             body = export_markdown(run_data)
             media_type = "text/markdown; charset=utf-8"

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, Union
+from typing import Any, Dict, List, Union
 
 from .benchmark import build_comparison_matrix
 from .redact import redact_text, sanitize_data
@@ -132,12 +134,110 @@ def export_markdown(run_data: Dict[str, Any]) -> str:
     return redact_text("\n".join(lines).rstrip() + "\n")
 
 
+def export_csv(run_data: Dict[str, Any]) -> str:
+    """Serialize benchmark run entries as redacted, CSV-injection-safe CSV."""
+    data = _prepare_run_payload(run_data)
+    buf = io.StringIO()
+    fieldnames = [
+        "run_id",
+        "provider",
+        "model",
+        "endpoint_url",
+        "prompt_label",
+        "status",
+        "ttft_ms",
+        "total_ms",
+        "tokens_out",
+        "tokens_per_sec",
+        "chars_per_sec",
+        "token_source",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+
+    def _safe_cell(val: Any) -> str:
+        s = redact_text(str("" if val is None else val))
+        if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + s
+        return s
+
+    for entry in data.get("results") or []:
+        writer.writerow(
+            {
+                "run_id": data.get("id", ""),
+                "provider": _safe_cell(entry.get("provider")),
+                "model": _safe_cell(entry.get("model")),
+                "endpoint_url": _safe_cell(entry.get("endpoint_url")),
+                "prompt_label": _safe_cell(entry.get("prompt_label") or entry.get("prompt_id")),
+                "status": _safe_cell(entry.get("status")),
+                "ttft_ms": entry.get("ttft_ms") if entry.get("ttft_ms") is not None else "",
+                "total_ms": entry.get("total_ms", ""),
+                "tokens_out": entry.get("tokens_out", 0),
+                "tokens_per_sec": entry.get("tokens_per_sec", 0.0),
+                "chars_per_sec": entry.get("chars_per_sec", 0.0),
+                "token_source": _safe_cell(entry.get("token_source")),
+            }
+        )
+    return redact_text(buf.getvalue())
+
+
+def compare_runs(baseline_run: Dict[str, Any], candidate_run: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare per-model tok/s and TTFT deltas between a baseline run and candidate run."""
+    base_prep = _prepare_run_payload(baseline_run)
+    cand_prep = _prepare_run_payload(candidate_run)
+    base_rows = {
+        (r.get("provider", ""), r.get("model", "")): r
+        for r in (base_prep.get("comparison", {}).get("model_summary") or [])
+    }
+    cand_rows = {
+        (r.get("provider", ""), r.get("model", "")): r
+        for r in (cand_prep.get("comparison", {}).get("model_summary") or [])
+    }
+    deltas: List[Dict[str, Any]] = []
+    for key in sorted(set(base_rows.keys()) | set(cand_rows.keys())):
+        b = base_rows.get(key)
+        c = cand_rows.get(key)
+        b_tps = float(b.get("avg_tokens_per_sec", 0.0)) if b else None
+        c_tps = float(c.get("avg_tokens_per_sec", 0.0)) if c else None
+        tps_pct = (
+            round(((c_tps - b_tps) / b_tps) * 100.0, 2)
+            if (b_tps is not None and c_tps is not None and b_tps > 0)
+            else None
+        )
+        b_ttft = b.get("avg_ttft_ms") if b else None
+        c_ttft = c.get("avg_ttft_ms") if c else None
+        ttft_delta = (
+            round(float(c_ttft) - float(b_ttft), 2)
+            if (b_ttft is not None and c_ttft is not None)
+            else None
+        )
+        deltas.append(
+            {
+                "provider": key[0],
+                "model": key[1],
+                "baseline_tps": b_tps,
+                "candidate_tps": c_tps,
+                "tps_delta_pct": tps_pct,
+                "baseline_ttft_ms": b_ttft,
+                "candidate_ttft_ms": c_ttft,
+                "ttft_delta_ms": ttft_delta,
+            }
+        )
+    return sanitize_data(
+        {
+            "baseline_id": base_prep.get("id"),
+            "candidate_id": cand_prep.get("id"),
+            "models": deltas,
+        }
+    )
+
+
 def write_export(
     run_data: Dict[str, Any],
     output_path: Union[str, Path],
     fmt: str = "markdown",
 ) -> Path:
-    """Write a redacted Markdown or JSON report to disk using UTF-8 encoding."""
+    """Write a redacted Markdown, JSON, or CSV report to disk using UTF-8 encoding."""
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fmt_norm = fmt.strip().lower()
@@ -145,8 +245,10 @@ def write_export(
         content = export_json(run_data)
     elif fmt_norm in ("md", "markdown"):
         content = export_markdown(run_data)
+    elif fmt_norm in ("csv",):
+        content = export_csv(run_data)
     else:
-        raise ValueError(f"Unsupported export format '{fmt}' (expected 'json' or 'markdown')")
+        raise ValueError(f"Unsupported export format '{fmt}' (expected 'json', 'markdown', or 'csv')")
 
     path.write_text(content, encoding="utf-8")
     return path

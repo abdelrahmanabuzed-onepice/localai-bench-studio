@@ -147,6 +147,24 @@ def test_fastapi_routes_end_to_end(tmp_path: Path, mock_ollama_url, mock_openai_
     assert exp_json.status_code == 200
     assert json.loads(exp_json.text)["id"] == run_id
 
+    exp_csv = client.get(f"/api/runs/{run_id}/export?format=csv&download=true")
+    assert exp_csv.status_code == 200
+    assert "text/csv" in exp_csv.headers.get("content-type", "")
+    assert "attachment;" in exp_csv.headers.get("content-disposition", "")
+    assert "provider,model," in exp_csv.text
+    assert "8.8.8.8" not in exp_csv.text
+
+    cmp_ok = client.get(f"/api/runs/compare?baseline_id={run_id}&candidate_id={run_id}")
+    assert cmp_ok.status_code == 200
+    cmp_payload = cmp_ok.json()
+    assert cmp_payload["baseline_id"] == run_id
+    assert cmp_payload["candidate_id"] == run_id
+    assert len(cmp_payload["models"]) == 2
+    assert cmp_payload["models"][0]["tps_delta_pct"] == 0.0
+
+    cmp_missing = client.get(f"/api/runs/compare?baseline_id={run_id}&candidate_id=999999")
+    assert cmp_missing.status_code == 404
+
     assert client.delete(f"/api/endpoints/{ep_id}").status_code == 200
     assert client.delete(f"/api/endpoints/{ep_id}").status_code == 404
     assert client.delete(f"/api/runs/{run_id}").status_code == 200
