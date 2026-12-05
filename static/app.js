@@ -133,6 +133,10 @@
         delEp.addEventListener("click", async () => {
           try {
             await api(`/api/endpoints/${ep.id}`, { method: "DELETE" });
+            state.selectedTargets = state.selectedTargets.filter(
+              (t) => !(t.provider === ep.provider && t.base_url === ep.base_url)
+            );
+            renderSelectedTargets();
             await probeAll();
           } catch (err) {
             els.benchStatus.textContent = `Failed to delete endpoint: ${err.message}`;

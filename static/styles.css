@@ -121,6 +121,7 @@ h2 {
   display: flex;
   flex-direction: column;
   gap: 20px;
+  min-width: 0;
 }
 
 .card {
@@ -128,6 +129,7 @@ h2 {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius);
   padding: 18px;
+  min-width: 0;
 }
 
 .card-header {
@@ -228,6 +230,7 @@ label {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   padding: 12px;
+  min-width: 0;
 }
 
 .endpoint-top {
@@ -308,7 +311,7 @@ label {
 
 .manual-row {
   display: grid;
-  grid-template-columns: 92px 1fr 1fr auto;
+  grid-template-columns: 92px minmax(0, 1fr) minmax(0, 1fr) auto;
   gap: 6px;
 }
 
@@ -383,6 +386,10 @@ label {
   color: var(--accent-gold);
 }
 
+.summary-section {
+  overflow-x: auto;
+}
+
 .summary-table {
   width: 100%;
   border-collapse: collapse;
@@ -434,6 +441,7 @@ label {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   padding: 12px;
+  min-width: 0;
 }
 
 .matrix-cell.winner {
@@ -498,4 +506,16 @@ label {
 .muted {
   color: var(--text-muted);
   font-size: 0.85rem;
+}
+
+@media (max-width: 640px) {
+  .shell {
+    padding: 12px;
+  }
+
+  .inline-form,
+  .manual-row,
+  .run-meta-grid {
+    grid-template-columns: 1fr;
+  }
 }
