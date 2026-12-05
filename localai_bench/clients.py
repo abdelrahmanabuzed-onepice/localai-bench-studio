@@ -183,6 +183,8 @@ def generate_prompt(
                         if not raw_line:
                             continue
                         data = json.loads(raw_line)
+                        if data.get("error"):
+                            raise RuntimeError(str(data["error"]))
                         piece = data.get("response") or ""
                         if piece:
                             if first_token_at is None:
@@ -219,6 +221,10 @@ def generate_prompt(
                             if payload_str == "[DONE]":
                                 break
                             data = json.loads(payload_str)
+                            if data.get("error"):
+                                err_obj = data["error"]
+                                msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                                raise RuntimeError(str(msg or "Server error"))
                             piece = _extract_openai_piece(data)
                             if piece:
                                 if first_token_at is None:
@@ -229,7 +235,11 @@ def generate_prompt(
                             )
                     else:
                         raw_bytes = resp.read()
-                        data = json.loads(raw_bytes.decode("utf-8"))
+                        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                        if data.get("error"):
+                            err_obj = data["error"]
+                            msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                            raise RuntimeError(str(msg or "Server error"))
                         piece = _extract_openai_piece(data)
                         if piece:
                             first_token_at = time.perf_counter()
@@ -318,10 +328,18 @@ def _extract_openai_metrics(
     if isinstance(timings, dict):
         pred_n = timings.get("predicted_n")
         pred_tps = timings.get("predicted_per_second")
+        pred_ms = timings.get("predicted_ms")
         if isinstance(pred_n, (int, float)) and pred_n > 0:
             tokens = int(pred_n)
         if isinstance(pred_tps, (int, float)) and pred_tps > 0:
             tps = float(pred_tps)
+        elif (
+            isinstance(pred_n, (int, float))
+            and pred_n > 0
+            and isinstance(pred_ms, (int, float))
+            and pred_ms > 0
+        ):
+            tps = float(pred_n) / (float(pred_ms) / 1000.0)
     return tokens, tps
 
 

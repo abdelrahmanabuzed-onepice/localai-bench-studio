@@ -104,17 +104,49 @@ def test_run_benchmark_matrix_and_redaction(tmp_path: Path, mock_ollama_url, moc
     assert REDACTED_IP in prompts_matrix[0]["prompt_text"]
 
 
-def test_http_500_and_validation_edge_cases(mock_ollama_url):
+def test_http_500_and_validation_edge_cases(mock_ollama_url, mock_openai_url):
+    openai_url, _ = mock_openai_url
+
     broken = generate_prompt("ollama", mock_ollama_url, "broken-model", "Trigger 500")
     assert broken["status"] == "error"
     assert broken["tokens_out"] == 0
     assert broken["error"]
+
+    ol_json_err = generate_prompt("ollama", mock_ollama_url, "json-error-model", "Trigger JSON error")
+    assert ol_json_err["status"] == "error"
+    assert "not found" in ol_json_err["error"]
+
+    oa_json_err = generate_prompt("openai", openai_url, "openai-json-error", "Trigger OpenAI error")
+    assert oa_json_err["status"] == "error"
+    assert "simulated openai error" in oa_json_err["error"]
+
+    oa_ms = generate_prompt("openai", openai_url, "llamacpp-predicted-ms", "Check predicted_ms")
+    assert oa_ms["status"] == "ok"
+    assert oa_ms["tokens_out"] == 20
+    assert oa_ms["tokens_per_sec"] == 80.0
 
     est = generate_prompt("ollama", mock_ollama_url, "estimated-model", "Estimate tokens")
     assert est["status"] == "ok"
     assert est["token_source"] == "estimated"
     assert est["tokens_out"] >= 1
     assert est["tokens_per_sec"] > 0
+
+    # Duplicate prompt IDs must not silently merge in comparison matrix
+    ephemeral = run_benchmark(
+        targets=[
+            {"provider": "ollama", "base_url": mock_ollama_url, "model": "llama3.2:latest"},
+            {"provider": "openai", "base_url": openai_url, "model": "llama3.2:latest"},
+        ],
+        prompts=[
+            {"id": "dup", "label": "First", "text": "Prompt one"},
+            {"id": "dup", "label": "Second", "text": "Prompt two"},
+        ],
+        store=None,
+    )
+    assert len(ephemeral["comparison"]["prompts"]) == 2
+    assert ephemeral["comparison"]["prompts"][0]["fastest_tps_key"] == (
+        f"ollama::llama3.2:latest::{mock_ollama_url}"
+    )
 
     import pytest
 

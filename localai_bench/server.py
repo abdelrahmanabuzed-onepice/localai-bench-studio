@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import socket
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
@@ -28,7 +29,7 @@ from .config import (
     TEMPLATES_DIR,
 )
 from .exporter import export_json, export_markdown
-from .redact import SafeRedactFilter, redact_text, sanitize_data
+from .redact import install_redact_logging, redact_text, sanitize_data
 from .storage import BenchmarkStore
 from .system_info import get_system_snapshot
 
@@ -77,13 +78,16 @@ class BenchmarkRequest(BaseModel):
 
 def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
     """Create a configured FastAPI instance backed by SQLite."""
-    root_logger = logging.getLogger()
-    if not any(isinstance(f, SafeRedactFilter) for f in root_logger.filters):
-        root_logger.addFilter(SafeRedactFilter())
+    install_redact_logging()
 
     store = BenchmarkStore(db_path=db_path, seed_defaults=True)
 
-    app = FastAPI(title=APP_NAME, version=APP_VERSION)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        install_redact_logging()
+        yield
+
+    app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan)
     app.state.store = store
 
     if STATIC_DIR.exists():
@@ -124,7 +128,10 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
 
     @app.post("/api/endpoints")
     def add_endpoint(payload: EndpointCreate) -> Dict[str, Any]:
-        ep = store.upsert_endpoint(payload.name, payload.provider, payload.base_url)
+        try:
+            ep = store.upsert_endpoint(payload.name, payload.provider, payload.base_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc)))
         return {"endpoint": ep}
 
     @app.delete("/api/endpoints/{endpoint_id}")
@@ -138,21 +145,23 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
     def probe(payload: Optional[ProbeRequest] = None) -> Dict[str, Any]:
         req = payload or ProbeRequest()
         targets: List[Dict[str, Any]]
-        if req.endpoints:
+        if req.endpoints is not None:
             targets = [t.model_dump() for t in req.endpoints]
         else:
             targets = store.list_endpoints()
 
-        probed = [
-            probe_endpoint(
+        probed: List[Dict[str, Any]] = []
+        for t in targets:
+            res = probe_endpoint(
                 name=str(t.get("name") or t.get("provider") or "Endpoint"),
                 provider=str(t.get("provider") or "ollama"),
                 base_url=str(t.get("base_url") or ""),
                 api_key=t.get("api_key"),
                 timeout=req.timeout,
             )
-            for t in targets
-        ]
+            if t.get("id") is not None:
+                res["id"] = t["id"]
+            probed.append(res)
         return {"endpoints": sanitize_data(probed)}
 
     @app.post("/api/benchmark")
@@ -236,6 +245,7 @@ def run_server(
     db_path: Optional[Union[str, Path]] = None,
 ) -> None:
     """Start the uvicorn server bound by default to 127.0.0.1."""
+    install_redact_logging()
     _ensure_port_available(host, port)
     app = create_app(db_path=db_path)
     uvicorn.run(app, host=host, port=port, log_level="info")

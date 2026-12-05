@@ -86,3 +86,59 @@ def test_sqlite_wal_and_crud(tmp_path: Path):
     assert store.delete_run(run_id) is True
     assert store.get_run(run_id) is None
     assert store.delete_endpoint(added["id"]) is True
+
+
+def test_markdown_escaping_and_concurrent_wal_writes(tmp_path: Path):
+    import threading
+
+    db_file = tmp_path / "concurrent.sqlite"
+    store = BenchmarkStore(db_path=db_file, seed_defaults=True)
+
+    errors = []
+
+    def worker(idx: int) -> None:
+        try:
+            for j in range(4):
+                store.save_run(
+                    title=f"Worker {idx}-{j}",
+                    system_snapshot={"os": "Windows"},
+                    config={"worker": idx},
+                    results=[
+                        {
+                            "provider": "openai",
+                            "endpoint_url": "http://127.0.0.1:8080",
+                            "model": "model|v1",
+                            "prompt_id": "p1",
+                            "prompt_label": "Code",
+                            "prompt_text": "Show code\nwith two lines",
+                            "output_text": "```python\nprint('hello')\n```",
+                            "ttft_ms": 5.0,
+                            "total_ms": 20.0,
+                            "tokens_out": 10,
+                            "tokens_per_sec": 50.0,
+                            "chars_per_sec": 120.0,
+                            "token_source": "reported",
+                            "status": "ok",
+                            "error": None,
+                        }
+                    ],
+                )
+        except Exception as exc:
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    runs = store.list_runs(limit=50)
+    assert len(runs) == 32
+
+    sample = store.get_run(runs[0]["id"])
+    assert sample is not None
+    md = export_markdown(sample)
+    assert "model\\|v1" in md
+    assert "````text" in md
+    assert "```python" in md

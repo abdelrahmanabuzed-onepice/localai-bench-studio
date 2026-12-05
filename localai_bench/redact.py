@@ -46,11 +46,10 @@ _SENSITIVE_KEYS = frozenset(
     }
 )
 
-# URL userinfo: scheme://user:pass@host or scheme://user@host
+# URL userinfo: scheme://user:pass@host, scheme://user@host, or scheme://:pass@host
 _URL_USERINFO_RE = re.compile(
     r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)"
-    r"(?P<user>[^/\s:@]+)"
-    r"(?::(?P<password>[^/\s@]*))?"
+    r"(?:(?P<user>[^/\s:@]+)(?::(?P<password>[^/\s@]*))?|:(?P<password_only>[^/\s@]+))"
     r"@",
 )
 
@@ -83,11 +82,11 @@ _IPV4_RE = re.compile(
     r"(?![\d.])"
 )
 
-# IPv6 candidate (bracketed or standalone with at least two colons)
+# IPv6 candidate (standalone or bracketed, avoiding alphanumeric word substrings like ollama::llama)
 _IPV6_RE = re.compile(
-    r"(?<![A-Fa-f0-9:])"
+    r"(?<![A-Za-z0-9_:])"
     r"(?:[A-Fa-f0-9]{0,4}:){2,7}[A-Fa-f0-9]{0,4}"
-    r"(?![A-Fa-f0-9:])"
+    r"(?![A-Za-z0-9_:])"
 )
 
 
@@ -109,6 +108,8 @@ def is_public_ip(ip_str: str) -> bool:
 
 def _replace_url_userinfo(match: Match[str]) -> str:
     scheme = match.group("scheme")
+    if match.group("password_only") is not None:
+        return f"{scheme}:{REDACTED_SECRET}@"
     has_pw = match.group("password") is not None
     if has_pw:
         return f"{scheme}{REDACTED_USER}:{REDACTED_SECRET}@"
@@ -193,10 +194,42 @@ class SafeRedactFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
-            msg = record.getMessage()
-            record.msg = redact_text(msg)
-            record.args = ()
+            if isinstance(record.msg, str):
+                record.msg = redact_text(record.msg)
+            else:
+                record.msg = redact_text(str(record.msg))
+
+            if isinstance(record.args, tuple):
+                record.args = tuple(sanitize_data(arg) for arg in record.args)
+            elif isinstance(record.args, dict):
+                record.args = sanitize_data(record.args)
         except Exception:
             record.msg = redact_text(str(record.msg))
-            record.args = ()
         return True
+
+
+def install_redact_logging() -> None:
+    """Attach SafeRedactFilter to root/package/uvicorn loggers and all their handlers."""
+    logger_names = {
+        "",
+        "localai_bench",
+        "localai_bench.clients",
+        "localai_bench.server",
+        "localai_bench.benchmark",
+        "httpx",
+        "httpcore",
+        "uvicorn",
+        "uvicorn.error",
+        "uvicorn.access",
+    }
+    for existing_name in list(logging.Logger.manager.loggerDict.keys()):
+        if existing_name.startswith(("localai_bench", "uvicorn", "httpx")):
+            logger_names.add(existing_name)
+
+    for name in logger_names:
+        target_logger = logging.getLogger(name) if name else logging.getLogger()
+        if not any(isinstance(f, SafeRedactFilter) for f in target_logger.filters):
+            target_logger.addFilter(SafeRedactFilter())
+        for handler in target_logger.handlers:
+            if not any(isinstance(f, SafeRedactFilter) for f in handler.filters):
+                handler.addFilter(SafeRedactFilter())

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Union
+from urllib.parse import urlsplit
 
 from .config import DEFAULT_DB_PATH, DEFAULT_ENDPOINTS, SQLITE_BUSY_TIMEOUT_MS
 from .redact import redact_text, sanitize_data, sanitize_url
@@ -30,7 +31,6 @@ class BenchmarkStore:
         conn = sqlite3.connect(str(self.db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute(f"PRAGMA busy_timeout={int(SQLITE_BUSY_TIMEOUT_MS)};")
             conn.execute("PRAGMA foreign_keys=ON;")
             yield conn
@@ -43,6 +43,7 @@ class BenchmarkStore:
 
     def _init_schema(self, seed_defaults: bool = True) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS endpoints (
@@ -128,7 +129,13 @@ class BenchmarkStore:
         clean_provider = (provider or "ollama").strip().lower()
         if clean_provider in ("llamacpp", "llama.cpp"):
             clean_provider = "openai"
-        clean_url = sanitize_url(base_url).rstrip("/")
+        if clean_provider not in ("ollama", "openai"):
+            raise ValueError(f"Unsupported provider '{clean_provider}'")
+        raw_url = (base_url or "").strip()
+        parsed = urlsplit(raw_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Invalid HTTP(S) endpoint URL: {sanitize_url(raw_url)}")
+        clean_url = sanitize_url(raw_url).rstrip("/")
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             existing = conn.execute(
@@ -168,7 +175,7 @@ class BenchmarkStore:
         results: List[Dict[str, Any]],
     ) -> int:
         created_at = datetime.now(timezone.utc).isoformat()
-        clean_title = redact_text(title or "Benchmark Run")
+        clean_title = redact_text((title or "").strip()) or "Benchmark Run"
         safe_system = json.dumps(sanitize_data(system_snapshot), ensure_ascii=False)
         safe_config = json.dumps(sanitize_data(config), ensure_ascii=False)
 

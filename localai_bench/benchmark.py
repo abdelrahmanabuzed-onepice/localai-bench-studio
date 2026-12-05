@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from .clients import generate_prompt
 from .config import DEFAULT_BENCH_TIMEOUT_SECONDS
-from .redact import redact_text, sanitize_url
+from .redact import redact_text, sanitize_data, sanitize_url
 from .storage import BenchmarkStore
 from .system_info import get_system_snapshot
 
@@ -27,6 +27,7 @@ def build_comparison_matrix(results: List[Dict[str, Any]]) -> Dict[str, Any]:
                 "prompt_text": res.get("prompt_text") or "",
                 "entries": [],
                 "fastest_tps_model": None,
+                "fastest_tps_key": None,
                 "lowest_ttft_model": None,
                 "lowest_total_ms_model": None,
             }
@@ -41,6 +42,9 @@ def build_comparison_matrix(results: List[Dict[str, Any]]) -> Dict[str, Any]:
         if ok_entries:
             best_tps = max(ok_entries, key=lambda e: float(e.get("tokens_per_sec") or 0.0))
             pdata["fastest_tps_model"] = best_tps.get("model")
+            pdata["fastest_tps_key"] = (
+                f"{best_tps.get('provider', '')}::{best_tps.get('model', '')}::{best_tps.get('endpoint_url', '')}"
+            )
 
             ttft_entries = [e for e in ok_entries if e.get("ttft_ms") is not None]
             if ttft_entries:
@@ -104,11 +108,19 @@ def run_benchmark(
     if not prompts:
         raise ValueError("At least one prompt is required")
 
-    system_snapshot = get_system_snapshot()
+    system_snapshot = sanitize_data(get_system_snapshot())
     results: List[Dict[str, Any]] = []
+    seen_prompt_ids = set()
 
     for idx, prompt_item in enumerate(prompts, start=1):
-        prompt_id = str(prompt_item.get("id") or f"prompt_{idx}")
+        base_pid = redact_text(str(prompt_item.get("id") or f"prompt_{idx}").strip() or f"prompt_{idx}")
+        prompt_id = base_pid
+        suffix = 2
+        while prompt_id in seen_prompt_ids:
+            prompt_id = f"{base_pid}_{suffix}"
+            suffix += 1
+        seen_prompt_ids.add(prompt_id)
+
         prompt_label = redact_text(str(prompt_item.get("label") or f"Prompt {idx}"))
         prompt_text = str(prompt_item.get("text") or "").strip()
         if not prompt_text:
@@ -164,12 +176,14 @@ def run_benchmark(
             created_at = saved["created_at"]
 
     matrix = build_comparison_matrix(results)
-    return {
-        "id": run_id,
-        "created_at": created_at,
-        "title": redact_text(title),
-        "system": system_snapshot,
-        "config": safe_config,
-        "results": results,
-        "comparison": matrix,
-    }
+    return sanitize_data(
+        {
+            "id": run_id,
+            "created_at": created_at,
+            "title": redact_text((title or "").strip()) or "Benchmark Run",
+            "system": system_snapshot,
+            "config": safe_config,
+            "results": results,
+            "comparison": matrix,
+        }
+    )

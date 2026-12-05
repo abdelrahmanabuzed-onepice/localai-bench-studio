@@ -12,6 +12,7 @@ from .clients import probe_endpoint
 from .config import (
     APP_NAME,
     APP_VERSION,
+    DEFAULT_BENCH_TIMEOUT_SECONDS,
     DEFAULT_HOST,
     DEFAULT_OLLAMA_URL,
     DEFAULT_OPENAI_URL,
@@ -19,7 +20,7 @@ from .config import (
     DEFAULT_PROBE_TIMEOUT_SECONDS,
 )
 from .exporter import export_json, export_markdown, write_export
-from .redact import sanitize_data
+from .redact import install_redact_logging, sanitize_data
 from .server import run_server
 from .storage import BenchmarkStore
 from .system_info import get_system_snapshot
@@ -68,6 +69,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--title", default="CLI Benchmark Run")
     p_bench.add_argument("--temperature", type=float, default=0.2)
     p_bench.add_argument("--max-tokens", type=int, default=256)
+    p_bench.add_argument("--timeout", type=float, default=DEFAULT_BENCH_TIMEOUT_SECONDS)
+    p_bench.add_argument("--api-key", default=None, help="Optional Bearer API key")
     p_bench.add_argument("--db", default=None, help="SQLite DB path")
     p_bench.add_argument("--export-json", default=None, help="Write JSON report to path")
     p_bench.add_argument("--export-md", default=None, help="Write Markdown report to path")
@@ -87,7 +90,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _configure_stdio_utf8()
+    install_redact_logging()
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -118,7 +133,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             DEFAULT_OLLAMA_URL if provider == "ollama" else DEFAULT_OPENAI_URL
         )
         targets: List[Dict[str, Any]] = [
-            {"provider": provider, "base_url": base_url, "model": m} for m in args.model
+            {
+                "provider": provider,
+                "base_url": base_url,
+                "model": m,
+                "api_key": args.api_key,
+            }
+            for m in args.model
         ]
         prompts: List[Dict[str, Any]] = [
             {"id": f"p{i}", "label": f"Prompt {i}", "text": p}
@@ -131,6 +152,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             title=args.title,
             temperature=args.temperature,
             max_tokens=args.max_tokens,
+            timeout=args.timeout,
             store=store,
         )
         if args.export_json:
@@ -142,7 +164,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "history":
         store = BenchmarkStore(db_path=args.db)
-        print(json.dumps({"runs": store.list_runs(limit=args.limit)}, indent=2, ensure_ascii=False))
+        payload = sanitize_data({"runs": store.list_runs(limit=args.limit)})
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "export":

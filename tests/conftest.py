@@ -69,6 +69,15 @@ class _MockOllamaHandler(BaseHTTPRequestHandler):
             self.send_error(500, "Model failure simulated")
             return
 
+        if model == "json-error-model":
+            raw = (json.dumps({"error": "model 'json-error-model' not found"}) + "\n").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
         self.end_headers()
@@ -145,6 +154,39 @@ class _MockOpenAIHandler(BaseHTTPRequestHandler):
         model = body.get("model", "")
         messages = body.get("messages") or []
         prompt_text = messages[-1].get("content", "") if messages else ""
+
+        if model == "openai-json-error":
+            raw = json.dumps({"error": {"message": "simulated openai error"}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if model == "llamacpp-predicted-ms":
+            payload = {
+                "id": "chatcmpl-ms",
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "```python\nprint('ok')\n```",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "timings": {"predicted_n": 20, "predicted_ms": 250.0},
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
 
         if model == "llamacpp-json-only":
             payload = {

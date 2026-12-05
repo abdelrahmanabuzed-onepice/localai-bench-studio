@@ -4,6 +4,7 @@
     selectedTargets: [],
     prompts: [],
     currentRun: null,
+    nextPromptSeq: 1,
   };
 
   const els = {
@@ -65,6 +66,15 @@
     renderEndpoints();
   }
 
+  function addTarget(target) {
+    const key = targetKey(target);
+    if (!state.selectedTargets.some((t) => targetKey(t) === key)) {
+      state.selectedTargets.push(target);
+      renderSelectedTargets();
+      renderEndpoints();
+    }
+  }
+
   function renderSelectedTargets() {
     els.selectedCount.textContent = `${state.selectedTargets.length} target${state.selectedTargets.length === 1 ? "" : "s"} selected`;
     els.selectedTargets.innerHTML = "";
@@ -107,12 +117,32 @@
       const title = document.createElement("strong");
       title.textContent = `${ep.name} (${ep.provider})`;
 
+      const statusWrap = document.createElement("div");
+      statusWrap.className = "run-controls";
+
       const status = document.createElement("span");
       status.className = `status-dot ${ep.online ? "status-online" : "status-offline"}`;
       status.textContent = ep.online ? `ONLINE ${ep.latency_ms}ms` : "OFFLINE";
+      statusWrap.appendChild(status);
+
+      if (ep.id !== null && ep.id !== undefined) {
+        const delEp = document.createElement("button");
+        delEp.type = "button";
+        delEp.className = "btn btn-ghost";
+        delEp.textContent = "Del";
+        delEp.addEventListener("click", async () => {
+          try {
+            await api(`/api/endpoints/${ep.id}`, { method: "DELETE" });
+            await probeAll();
+          } catch (err) {
+            els.benchStatus.textContent = `Failed to delete endpoint: ${err.message}`;
+          }
+        });
+        statusWrap.appendChild(delEp);
+      }
 
       top.appendChild(title);
-      top.appendChild(status);
+      top.appendChild(statusWrap);
       card.appendChild(top);
 
       const meta = document.createElement("div");
@@ -288,7 +318,12 @@
 
       (p.entries || []).forEach((entry) => {
         const cell = document.createElement("div");
-        const isWinner = p.fastest_tps_model && entry.model === p.fastest_tps_model && entry.status === "ok";
+        const entryKey = `${entry.provider}::${entry.model}::${entry.endpoint_url}`;
+        const isWinner =
+          entry.status === "ok" &&
+          (p.fastest_tps_key
+            ? entryKey === p.fastest_tps_key
+            : Boolean(p.fastest_tps_model && entry.model === p.fastest_tps_model));
         cell.className = `matrix-cell ${isWinner ? "winner" : ""}`;
 
         const cellHead = document.createElement("div");
@@ -335,6 +370,8 @@
       const res = await api("/api/probe", { method: "POST", body: JSON.stringify({}) });
       state.probedEndpoints = res.endpoints || [];
       renderEndpoints();
+    } catch (err) {
+      els.benchStatus.textContent = `Probe failed: ${err.message}`;
     } finally {
       els.btnProbeAll.disabled = false;
       els.btnProbeAll.textContent = "Probe Endpoints";
@@ -367,8 +404,12 @@
       sub.textContent = `${r.ok_count || 0}/${r.result_count || 0} ok • avg ${r.avg_tps ?? 0} tok/s`;
       info.append(t, sub);
       info.addEventListener("click", async () => {
-        const full = await api(`/api/runs/${r.id}`);
-        renderRun(full);
+        try {
+          const full = await api(`/api/runs/${r.id}`);
+          renderRun(full);
+        } catch (err) {
+          els.benchStatus.textContent = `Failed to load run #${r.id}: ${err.message}`;
+        }
       });
 
       const del = document.createElement("button");
@@ -376,8 +417,19 @@
       del.className = "btn btn-ghost";
       del.textContent = "Del";
       del.addEventListener("click", async () => {
-        await api(`/api/runs/${r.id}`, { method: "DELETE" });
-        await loadHistory();
+        try {
+          await api(`/api/runs/${r.id}`, { method: "DELETE" });
+          if (state.currentRun && state.currentRun.id === r.id) {
+            state.currentRun = null;
+            els.btnExportMd.disabled = true;
+            els.btnExportJson.disabled = true;
+            els.summarySection.innerHTML = '<p class="muted">Run deleted. Select another run or execute a new benchmark.</p>';
+            els.matrixSection.innerHTML = "";
+          }
+          await loadHistory();
+        } catch (err) {
+          els.benchStatus.textContent = `Failed to delete run #${r.id}: ${err.message}`;
+        }
       });
 
       row.append(info, del);
@@ -388,39 +440,49 @@
   async function init() {
     const defaults = await api("/api/defaults");
     state.prompts = (defaults.prompts || []).map((p) => ({ ...p }));
+    state.nextPromptSeq = state.prompts.length + 1;
     renderPrompts();
     renderSelectedTargets();
     await Promise.all([loadSystem(), probeAll(), loadHistory()]);
   }
 
   els.btnProbeAll.addEventListener("click", probeAll);
-  els.btnRefreshHistory.addEventListener("click", loadHistory);
+  els.btnRefreshHistory.addEventListener("click", () => {
+    loadHistory().catch((err) => {
+      els.benchStatus.textContent = `History refresh failed: ${err.message}`;
+    });
+  });
 
   els.addEndpointForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    await api("/api/endpoints", {
-      method: "POST",
-      body: JSON.stringify({
-        name: els.epName.value.trim(),
-        provider: els.epProvider.value,
-        base_url: els.epUrl.value.trim(),
-      }),
-    });
-    els.epName.value = "";
-    els.epUrl.value = "";
-    await probeAll();
+    try {
+      await api("/api/endpoints", {
+        method: "POST",
+        body: JSON.stringify({
+          name: els.epName.value.trim(),
+          provider: els.epProvider.value,
+          base_url: els.epUrl.value.trim(),
+        }),
+      });
+      els.epName.value = "";
+      els.epUrl.value = "";
+      els.benchStatus.textContent = "Endpoint saved.";
+      await probeAll();
+    } catch (err) {
+      els.benchStatus.textContent = `Could not save endpoint: ${err.message}`;
+    }
   });
 
   els.btnAddManual.addEventListener("click", () => {
     const model = els.manualModel.value.trim();
     const base_url = els.manualUrl.value.trim();
     if (!model || !base_url) return;
-    toggleTarget({ provider: els.manualProvider.value, base_url, model });
+    addTarget({ provider: els.manualProvider.value, base_url, model });
     els.manualModel.value = "";
   });
 
   els.btnAddPrompt.addEventListener("click", () => {
-    const n = state.prompts.length + 1;
+    const n = state.nextPromptSeq++;
     state.prompts.push({ id: `prompt_${n}`, label: `Prompt ${n}`, text: "" });
     renderPrompts();
   });
@@ -436,6 +498,9 @@
       return;
     }
 
+    const parsedTemp = parseFloat(els.runTemp.value);
+    const parsedMax = parseInt(els.runMaxTokens.value, 10);
+
     els.btnRunBench.disabled = true;
     els.benchStatus.textContent = "Running benchmark across selected models...";
     try {
@@ -443,8 +508,8 @@
         title: els.runTitle.value.trim() || "Benchmark Run",
         targets: state.selectedTargets,
         prompts: validPrompts,
-        temperature: Number(els.runTemp.value) || 0.2,
-        max_tokens: Number(els.runMaxTokens.value) || 256,
+        temperature: Number.isFinite(parsedTemp) ? parsedTemp : 0.2,
+        max_tokens: Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : 256,
       };
       const run = await api("/api/benchmark", { method: "POST", body: JSON.stringify(payload) });
       renderRun(run);

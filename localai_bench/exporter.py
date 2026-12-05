@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, Union
 
 from .benchmark import build_comparison_matrix
 from .redact import redact_text, sanitize_data
+
+
+def _md_cell(value: Any) -> str:
+    return str(value if value is not None else "").replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+
+
+def _safe_fence(text: str) -> str:
+    runs = re.findall(r"`+", text or "")
+    max_len = max((len(r) for r in runs), default=0)
+    return "`" * max(4, max_len + 1)
 
 
 def _prepare_run_payload(run_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -63,9 +74,9 @@ def export_markdown(run_data: Dict[str, Any]) -> str:
         ttft = row.get("avg_ttft_ms")
         total = row.get("avg_total_ms")
         lines.append(
-            f"| {row.get('provider', '')} "
-            f"| `{row.get('model', '')}` "
-            f"| `{row.get('endpoint_url', '')}` "
+            f"| {_md_cell(row.get('provider', ''))} "
+            f"| `{_md_cell(row.get('model', ''))}` "
+            f"| `{_md_cell(row.get('endpoint_url', ''))}` "
             f"| {ttft if ttft is not None else '-'} "
             f"| {total if total is not None else '-'} "
             f"| {row.get('avg_tokens_per_sec', 0.0)} "
@@ -78,7 +89,8 @@ def export_markdown(run_data: Dict[str, Any]) -> str:
     for p in prompts:
         lines.append(f"### Prompt: {p.get('prompt_label', p.get('prompt_id', 'Prompt'))}")
         lines.append("")
-        lines.append(f"> {p.get('prompt_text', '')}")
+        prompt_quote = "\n".join(f"> {line}" for line in str(p.get("prompt_text", "")).splitlines() or [""])
+        lines.append(prompt_quote)
         lines.append("")
         if p.get("fastest_tps_model"):
             lines.append(f"- **Fastest Throughput:** `{p['fastest_tps_model']}`")
@@ -92,24 +104,26 @@ def export_markdown(run_data: Dict[str, Any]) -> str:
         for entry in p.get("entries") or []:
             ttft_val = entry.get("ttft_ms")
             lines.append(
-                f"| {entry.get('provider', '')} "
-                f"| `{entry.get('model', '')}` "
-                f"| {entry.get('status', '')} "
+                f"| {_md_cell(entry.get('provider', ''))} "
+                f"| `{_md_cell(entry.get('model', ''))}` "
+                f"| {_md_cell(entry.get('status', ''))} "
                 f"| {ttft_val if ttft_val is not None else '-'} "
                 f"| {entry.get('total_ms', 0.0)} "
                 f"| {entry.get('tokens_out', 0)} "
                 f"| {entry.get('tokens_per_sec', 0.0)} "
                 f"| {entry.get('chars_per_sec', 0.0)} "
-                f"| {entry.get('token_source', '')} |"
+                f"| {_md_cell(entry.get('token_source', ''))} |"
             )
         lines.append("")
         for entry in p.get("entries") or []:
             lines.append(f"#### Output — `{entry.get('model', '')}` ({entry.get('provider', '')})")
             if entry.get("status") == "ok":
+                out_text = entry.get("output_text") or ""
+                fence = _safe_fence(out_text)
                 lines.append("")
-                lines.append("```text")
-                lines.append(entry.get("output_text") or "")
-                lines.append("```")
+                lines.append(f"{fence}text")
+                lines.append(out_text)
+                lines.append(fence)
             else:
                 lines.append("")
                 lines.append(f"Error: `{entry.get('error') or 'unknown error'}`")

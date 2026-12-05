@@ -56,13 +56,37 @@ def test_fastapi_routes_end_to_end(tmp_path: Path, mock_ollama_url, mock_openai_
     assert sys_resp.status_code == 200
     assert "python_version" in sys_resp.json()
 
-    # Endpoints CRUD
+    # Endpoints CRUD + invalid URL rejection
+    assert (
+        client.post(
+            "/api/endpoints",
+            json={"name": "Blank", "provider": "ollama", "base_url": "    "},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/endpoints",
+            json={"name": "FTP", "provider": "ollama", "base_url": "ftp://8.8.8.8"},
+        ).status_code
+        == 400
+    )
+
     ep_add = client.post(
         "/api/endpoints",
         json={"name": "Mock Ollama", "provider": "ollama", "base_url": mock_ollama_url},
     )
     assert ep_add.status_code == 200
     ep_id = ep_add.json()["endpoint"]["id"]
+
+    # Probe saved DB endpoints preserves ID; empty explicit list returns []
+    probe_db = client.post("/api/probe", json={})
+    assert probe_db.status_code == 200
+    assert any(ep.get("id") == ep_id for ep in probe_db.json()["endpoints"])
+
+    probe_empty = client.post("/api/probe", json={"endpoints": []})
+    assert probe_empty.status_code == 200
+    assert probe_empty.json()["endpoints"] == []
 
     # Probe mock + offline
     probe = client.post(
@@ -178,3 +202,49 @@ def test_cli_commands(tmp_path: Path, capsys, mock_ollama_url, offline_url):
     assert cli.main(["export", "--run-id", str(run_id), "--format", "markdown", "--db", str(db_path)]) == 0
     md_stdout = capsys.readouterr().out
     assert "# CLI Benchmark Run" in md_stdout
+
+
+def test_live_uvicorn_localhost_startup(tmp_path: Path):
+    import socket
+    import subprocess
+    import sys
+    import time
+    import httpx
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "localai_bench",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--db",
+            str(tmp_path / "live.sqlite"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        healthy = False
+        for _ in range(40):
+            try:
+                r = httpx.get(f"http://127.0.0.1:{port}/api/health", timeout=0.5)
+                if r.status_code == 200:
+                    assert r.json()["sqlite"]["journal_mode"].lower() == "wal"
+                    assert httpx.get(f"http://127.0.0.1:{port}/static/app.js", timeout=0.5).status_code == 200
+                    healthy = True
+                    break
+            except Exception:
+                time.sleep(0.15)
+        assert healthy, "Live uvicorn server failed to become healthy"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)

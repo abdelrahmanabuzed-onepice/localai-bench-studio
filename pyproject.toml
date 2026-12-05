@@ -20,6 +20,9 @@ dependencies = [
 [project.scripts]
 localai-bench = "localai_bench.__main__:main"
 
+[tool.setuptools.packages.find]
+include = ["localai_bench*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
