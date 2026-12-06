@@ -3,6 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="author" content="Abdelrahman Abouzed" />
+  <meta name="description" content="LocalAI Bench Studio Obsidian HUD for benchmarking Ollama and llama.cpp / OpenAI-compatible local AI endpoints with TTFT, Vulkan iGPU telemetry, and Arabic throughput metrics." />
   <title>LocalAI Bench Studio</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -20,7 +22,7 @@
       <div class="telemetry-strip" id="system-telemetry">
         <span class="pill">OS: <strong id="sys-os">--</strong></span>
         <span class="pill">CPU: <strong id="sys-cpu">--</strong></span>
-        <span class="pill">RAM: <strong id="sys-ram">--</strong></span>
+        <span class="pill" id="sys-ram-pill">RAM: <strong id="sys-ram">--</strong></span>
         <button id="btn-probe-all" class="btn btn-gold" type="button">Probe Endpoints</button>
       </div>
     </header>
@@ -34,7 +36,7 @@
             <span class="badge-gold" id="selected-count">0 targets selected</span>
           </div>
 
-          <div id="endpoints-list" class="endpoints-list"></div>
+          <div id="endpoints-list" class="endpoints-list" aria-live="polite"></div>
 
           <form id="add-endpoint-form" class="inline-form">
             <input id="ep-name" type="text" placeholder="Endpoint name (e.g. Local vLLM)" required />
@@ -67,7 +69,7 @@
             <h2>Saved Run History (SQLite WAL)</h2>
             <button id="btn-refresh-history" class="btn btn-ghost" type="button">Refresh</button>
           </div>
-          <div id="history-list" class="history-list">
+          <div id="history-list" class="history-list" aria-live="polite">
             <p class="muted">No saved benchmark runs yet.</p>
           </div>
         </section>
@@ -112,7 +114,7 @@
             </div>
           </div>
 
-          <div id="summary-section" class="summary-section">
+          <div id="summary-section" class="summary-section" aria-live="polite">
             <p class="muted">Select one or more models and run a benchmark to inspect TTFT, tokens/sec, and side-by-side outputs.</p>
           </div>
 

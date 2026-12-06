@@ -10,27 +10,57 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .config import DEFAULT_BENCH_TIMEOUT_SECONDS, DEFAULT_PROBE_TIMEOUT_SECONDS
-from .redact import redact_text, sanitize_url
+from .config import (
+    DEFAULT_BENCH_TIMEOUT_SECONDS,
+    DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    DEFAULT_PROBE_TIMEOUT_SECONDS,
+    MAX_STREAM_OUTPUT_CHARS,
+)
+from .redact import redact_text, sanitize_url, validate_endpoint_url
 
 logger = logging.getLogger(__name__)
 
 
 def estimate_tokens(text: str) -> int:
-    """Estimate token count when a server does not report exact token metrics."""
+    """Estimate token count accounting for denser Arabic BPE script alongside English."""
     if not text:
         return 0
-    return max(1, round(len(text) / 4.0))
+    arabic_chars = sum(1 for ch in text if "\u0600" <= ch <= "\u06FF")
+    other_chars = len(text) - arabic_chars
+    return max(1, round((arabic_chars / 2.0) + (other_chars / 4.0)))
 
 
 def _normalize_base_url(base_url: str) -> str:
-    cleaned = (base_url or "").strip().rstrip("/")
-    if not cleaned:
-        raise ValueError("Endpoint URL must not be empty")
-    parsed = urlsplit(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"Invalid HTTP(S) endpoint URL: {sanitize_url(cleaned)}")
-    return cleaned
+    return validate_endpoint_url(base_url)
+
+
+def _build_client_timeout(timeout: float) -> httpx.Timeout:
+    """Bound TCP connect phase cleanly while respecting caller total/read budget."""
+    total = max(0.1, float(timeout))
+    connect_limit = min(DEFAULT_CONNECT_TIMEOUT_SECONDS, total)
+    return httpx.Timeout(total, connect=connect_limit)
+
+
+def _append_chunk_bounded(
+    chunks: List[str],
+    piece: str,
+    total_chars: int,
+    max_output_chars: int,
+) -> tuple[int, bool]:
+    """Append streamed text up to max_output_chars without unbounded RAM growth."""
+    if not piece:
+        return total_chars, False
+    if max_output_chars <= 0:
+        chunks.append(piece)
+        return total_chars + len(piece), False
+    remaining = max_output_chars - total_chars
+    if remaining <= 0:
+        return total_chars, True
+    if len(piece) > remaining:
+        chunks.append(piece[:remaining])
+        return max_output_chars, True
+    chunks.append(piece)
+    return total_chars + len(piece), False
 
 
 def _build_headers(api_key: Optional[str]) -> Dict[str, str]:
@@ -67,9 +97,11 @@ def probe_endpoint(
 
     headers = _build_headers(api_key)
     models: List[Dict[str, Any]] = []
+    running_models: List[Dict[str, Any]] = []
+    vram_allocated_mb = 0.0
 
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=_build_client_timeout(timeout)) as client:
             if prov == "ollama":
                 resp = client.get(f"{normalized}/api/tags", headers=headers)
                 resp.raise_for_status()
@@ -87,6 +119,28 @@ def probe_endpoint(
                             "family": details.get("family"),
                         }
                     )
+                try:
+                    ps_resp = client.get(f"{normalized}/api/ps", headers=headers)
+                    if ps_resp.status_code == 200:
+                        ps_payload = ps_resp.json()
+                        for rm in ps_payload.get("models", []) or []:
+                            if not isinstance(rm, dict):
+                                continue
+                            size_b = float(rm.get("size") or 0)
+                            vram_b = float(rm.get("size_vram") or 0)
+                            vram_mb = round(vram_b / (1024 * 1024), 1)
+                            vram_allocated_mb += vram_mb
+                            offload_pct = round((vram_b / size_b) * 100.0, 1) if size_b > 0 else 0.0
+                            running_models.append(
+                                {
+                                    "name": str(rm.get("name") or rm.get("model") or ""),
+                                    "size_mb": round(size_b / (1024 * 1024), 1),
+                                    "size_vram_mb": vram_mb,
+                                    "gpu_offload_pct": offload_pct,
+                                }
+                            )
+                except Exception:
+                    pass
             elif prov in ("openai", "llamacpp", "llama.cpp"):
                 prov = "openai"
                 resp = client.get(f"{normalized}/v1/models", headers=headers)
@@ -116,6 +170,8 @@ def probe_endpoint(
             "online": True,
             "latency_ms": latency_ms,
             "models": [m for m in models if m.get("name")],
+            "running_models": [rm for rm in running_models if rm.get("name")],
+            "vram_allocated_mb": round(vram_allocated_mb, 1),
             "error": None,
         }
     except Exception as exc:
@@ -142,6 +198,7 @@ def generate_prompt(
     temperature: float = 0.2,
     max_tokens: int = 256,
     timeout: float = DEFAULT_BENCH_TIMEOUT_SECONDS,
+    max_output_chars: int = MAX_STREAM_OUTPUT_CHARS,
 ) -> Dict[str, Any]:
     """Execute a single prompt against Ollama or OpenAI-compatible server and measure throughput."""
     prov = (provider or "ollama").strip().lower()
@@ -160,11 +217,13 @@ def generate_prompt(
     start = time.perf_counter()
     first_token_at: Optional[float] = None
     chunks: List[str] = []
+    total_chars = 0
+    truncated = False
     reported_tokens: Optional[int] = None
     reported_tps: Optional[float] = None
 
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=_build_client_timeout(timeout)) as client:
             if prov == "ollama":
                 body = {
                     "model": model,
@@ -189,7 +248,12 @@ def generate_prompt(
                         if piece:
                             if first_token_at is None:
                                 first_token_at = time.perf_counter()
-                            chunks.append(piece)
+                            total_chars, hit_cap = _append_chunk_bounded(
+                                chunks, piece, total_chars, max_output_chars
+                            )
+                            if hit_cap:
+                                truncated = True
+                                break
                         if data.get("done"):
                             eval_count = data.get("eval_count")
                             eval_duration = data.get("eval_duration")
@@ -229,7 +293,12 @@ def generate_prompt(
                             if piece:
                                 if first_token_at is None:
                                     first_token_at = time.perf_counter()
-                                chunks.append(piece)
+                                total_chars, hit_cap = _append_chunk_bounded(
+                                    chunks, piece, total_chars, max_output_chars
+                                )
+                                if hit_cap:
+                                    truncated = True
+                                    break
                             reported_tokens, reported_tps = _extract_openai_metrics(
                                 data, reported_tokens, reported_tps
                             )
@@ -243,7 +312,9 @@ def generate_prompt(
                         piece = _extract_openai_piece(data)
                         if piece:
                             first_token_at = time.perf_counter()
-                            chunks.append(piece)
+                            total_chars, truncated = _append_chunk_bounded(
+                                chunks, piece, total_chars, max_output_chars
+                            )
                         reported_tokens, reported_tps = _extract_openai_metrics(
                             data, reported_tokens, reported_tps
                         )
@@ -286,6 +357,7 @@ def generate_prompt(
             "tokens_per_sec": tokens_per_sec,
             "chars_per_sec": chars_per_sec,
             "token_source": token_source,
+            "output_truncated": truncated,
             "status": "ok",
             "error": None,
         }
@@ -294,6 +366,30 @@ def generate_prompt(
         err_msg = redact_text(str(exc)) or exc.__class__.__name__
         logger.debug("Benchmark error for %s (%s): %s", model, safe_url, err_msg)
         return _error_result(prov, safe_url, model, err_msg, elapsed_ms)
+
+
+def unload_ollama_model(
+    base_url: str,
+    model: str,
+    api_key: Optional[str] = None,
+    timeout: float = 5.0,
+) -> Dict[str, Any]:
+    """Request immediate VRAM release for a loaded Ollama model via keep_alive=0."""
+    clean_model = (model or "").strip()
+    if not clean_model:
+        raise ValueError("Model name must not be empty")
+    normalized = _normalize_base_url(base_url)
+    safe_url = sanitize_url(normalized)
+    headers = _build_headers(api_key)
+    headers["Content-Type"] = "application/json"
+    with httpx.Client(timeout=_build_client_timeout(timeout)) as client:
+        resp = client.post(
+            f"{normalized}/api/generate",
+            headers=headers,
+            json={"model": clean_model, "keep_alive": 0, "stream": False},
+        )
+        resp.raise_for_status()
+    return {"unloaded": True, "model": clean_model, "base_url": safe_url}
 
 
 def _extract_openai_piece(data: Dict[str, Any]) -> str:
@@ -361,6 +457,7 @@ def _error_result(
         "tokens_per_sec": 0.0,
         "chars_per_sec": 0.0,
         "token_source": "none",
+        "output_truncated": False,
         "status": "error",
         "error": error_msg,
     }

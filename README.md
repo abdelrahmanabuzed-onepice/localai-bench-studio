@@ -1,5 +1,9 @@
 # LocalAI Bench Studio
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
+[![FastAPI HUD](https://img.shields.io/badge/UI-FastAPI_Obsidian-0ea5e9)](templates/index.html)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 A dark Obsidian & Gold (`#0f172a` / `#1e293b` / `#d4af37`, `#e2e8f0` text) **Local AI Model Benchmark & Prompt Studio** for probing, benchmarking, and comparing local **Ollama** and **llama.cpp / OpenAI-compatible** inference servers.
 
 ## Features
@@ -93,6 +97,12 @@ localai-bench-studio/
 ```bash
 pytest -v
 ```
+
+## Author & Bilingual Summary (نبذة عربية)
+
+Maintained by **Abdelrahman Abouzed** — [GitHub `@abdelrahmanabuzed-onepice`](https://github.com/abdelrahmanabuzed-onepice) • [LocalAI Bench Studio Overview](https://abdelrahmanabuzed-onepice.github.io/#localai-bench-studio) • [Local AI Prompt Toolkit](https://github.com/abdelrahmanabuzed-onepice/local-ai-prompt-toolkit).
+
+**بالعربية:** لوحة قياس سرعة وزمن الاستجابة لخوادم الذكاء الاصطناعي المحلية (**Ollama** و**llama.cpp**) مع دعم قياس النصوص العربية والـ Vulkan وحماية الذاكرة والتصدير الآمن.
 
 ## License
 

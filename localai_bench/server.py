@@ -9,13 +9,13 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .benchmark import build_comparison_matrix, run_benchmark
-from .clients import probe_endpoint
+from .benchmark import BenchmarkGuardError, build_comparison_matrix, run_benchmark
+from .clients import probe_endpoint, unload_ollama_model
 from .config import (
     APP_NAME,
     APP_VERSION,
@@ -24,9 +24,12 @@ from .config import (
     DEFAULT_PORT,
     DEFAULT_PROBE_TIMEOUT_SECONDS,
     DEFAULT_PROMPTS,
+    MAX_CONCURRENT_BENCHMARKS,
+    MAX_RAM_USAGE_PCT,
     PALETTE,
     STATIC_DIR,
     TEMPLATES_DIR,
+    WARN_RAM_USAGE_PCT,
 )
 from .exporter import compare_runs, export_csv, export_json, export_markdown
 from .redact import install_redact_logging, redact_text, sanitize_data
@@ -52,6 +55,12 @@ class ProbeTarget(BaseModel):
 class ProbeRequest(BaseModel):
     endpoints: Optional[List[ProbeTarget]] = None
     timeout: float = Field(default=DEFAULT_PROBE_TIMEOUT_SECONDS, ge=0.2, le=30.0)
+
+
+class UnloadModelRequest(BaseModel):
+    base_url: str = Field(..., min_length=4, max_length=512)
+    model: str = Field(..., min_length=1, max_length=256)
+    api_key: Optional[str] = None
 
 
 class BenchmarkTarget(BaseModel):
@@ -90,6 +99,24 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
     app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan)
     app.state.store = store
 
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        if not request.url.path.startswith(("/docs", "/redoc", "/openapi.json")):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+                "script-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+            )
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -108,6 +135,11 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
             "app": APP_NAME,
             "version": APP_VERSION,
             "palette": PALETTE,
+            "limits": {
+                "max_concurrent_benchmarks": MAX_CONCURRENT_BENCHMARKS,
+                "warn_ram_pct": WARN_RAM_USAGE_PCT,
+                "max_ram_pct": MAX_RAM_USAGE_PCT,
+            },
             "sqlite": store.get_pragmas(),
         }
 
@@ -164,6 +196,20 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
             probed.append(res)
         return {"endpoints": sanitize_data(probed)}
 
+    @app.post("/api/unload")
+    def unload_model(payload: UnloadModelRequest) -> Dict[str, Any]:
+        try:
+            res = unload_ollama_model(
+                base_url=payload.base_url,
+                model=payload.model,
+                api_key=payload.api_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc)))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=redact_text(str(exc)))
+        return sanitize_data(res)
+
     @app.post("/api/benchmark")
     def benchmark(payload: BenchmarkRequest) -> Dict[str, Any]:
         targets = [t.model_dump() for t in payload.targets]
@@ -180,6 +226,8 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc)))
+        except BenchmarkGuardError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=redact_text(str(exc)))
         return sanitize_data(run_data)
 
     @app.get("/api/runs")
@@ -217,6 +265,7 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
         run_id: int,
         format: str = Query(default="json", pattern="^(json|markdown|md|csv)$"),
         download: bool = Query(default=False),
+        bom: bool = Query(default=False),
     ) -> Response:
         run_data = store.get_run(run_id)
         if run_data is None:
@@ -227,7 +276,7 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
             media_type = "application/json; charset=utf-8"
             ext = "json"
         elif fmt_norm == "csv":
-            body = export_csv(run_data)
+            body = export_csv(run_data, bom=bom)
             media_type = "text/csv; charset=utf-8"
             ext = "csv"
         else:

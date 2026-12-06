@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -19,7 +20,14 @@ from .config import (
     DEFAULT_PORT,
     DEFAULT_PROBE_TIMEOUT_SECONDS,
 )
-from .exporter import export_json, export_markdown, write_export
+from .exporter import (
+    compare_runs,
+    export_comparison_markdown,
+    export_csv,
+    export_json,
+    export_markdown,
+    write_export,
+)
 from .redact import install_redact_logging, sanitize_data
 from .server import run_server
 from .storage import BenchmarkStore
@@ -63,8 +71,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument(
         "--prompt",
         action="append",
-        required=True,
+        default=[],
         help="Prompt text (repeat --prompt for multi-prompt suites)",
+    )
+    p_bench.add_argument(
+        "--prompt-file",
+        action="append",
+        default=[],
+        help="UTF-8 prompt file path (supports Arabic/multiline prompts)",
     )
     p_bench.add_argument("--title", default="CLI Benchmark Run")
     p_bench.add_argument("--temperature", type=float, default=0.2)
@@ -74,6 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--db", default=None, help="SQLite DB path")
     p_bench.add_argument("--export-json", default=None, help="Write JSON report to path")
     p_bench.add_argument("--export-md", default=None, help="Write Markdown report to path")
+    p_bench.add_argument("--export-csv", default=None, help="Write CSV report to path")
 
     # history
     p_hist = sub.add_parser("history", help="List recent benchmark runs from SQLite")
@@ -81,11 +96,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist.add_argument("--db", default=None)
 
     # export
-    p_exp = sub.add_parser("export", help="Export a saved run as Markdown or JSON")
+    p_exp = sub.add_parser("export", help="Export a saved run as Markdown, JSON, or CSV")
     p_exp.add_argument("--run-id", type=int, required=True)
-    p_exp.add_argument("--format", default="markdown", choices=["markdown", "md", "json"])
+    p_exp.add_argument("--format", default="markdown", choices=["markdown", "md", "json", "csv"])
     p_exp.add_argument("--output", default=None, help="Optional file path (UTF-8)")
     p_exp.add_argument("--db", default=None)
+
+    # compare
+    p_cmp = sub.add_parser("compare", help="Compare per-model tok/s & TTFT deltas across two saved runs")
+    p_cmp.add_argument("--baseline", type=int, required=True, help="Baseline run ID")
+    p_cmp.add_argument("--candidate", type=int, required=True, help="Candidate run ID")
+    p_cmp.add_argument("--format", default="json", choices=["json", "markdown", "md"], help="Comparison output format")
+    p_cmp.add_argument("--output", default=None, help="Optional output file path (UTF-8)")
+    p_cmp.add_argument("--db", default=None)
 
     return parser
 
@@ -145,6 +168,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             {"id": f"p{i}", "label": f"Prompt {i}", "text": p}
             for i, p in enumerate(args.prompt, start=1)
         ]
+        for raw_pf in args.prompt_file:
+            pf = Path(raw_pf)
+            if not pf.exists() or not pf.is_file():
+                print(f"Prompt file not found: {pf}", file=sys.stderr)
+                return 2
+            content = pf.read_text(encoding="utf-8").strip()
+            if content:
+                idx = len(prompts) + 1
+                prompts.append({"id": f"p{idx}", "label": pf.stem, "text": content})
+        if not prompts:
+            print("At least one --prompt or --prompt-file with non-empty text is required", file=sys.stderr)
+            return 2
+
         store = BenchmarkStore(db_path=args.db)
         run_data = run_benchmark(
             targets=targets,
@@ -159,6 +195,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             write_export(run_data, args.export_json, fmt="json")
         if args.export_md:
             write_export(run_data, args.export_md, fmt="markdown")
+        if args.export_csv:
+            write_export(run_data, args.export_csv, fmt="csv")
         print(export_json(run_data))
         return 0
 
@@ -179,8 +217,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             if args.format == "json":
                 print(export_json(run_data))
+            elif args.format == "csv":
+                print(export_csv(run_data))
             else:
                 print(export_markdown(run_data))
+        return 0
+
+    if args.command == "compare":
+        store = BenchmarkStore(db_path=args.db)
+        baseline_run = store.get_run(args.baseline)
+        if baseline_run is None:
+            print(f"Baseline run ID {args.baseline} not found", file=sys.stderr)
+            return 1
+        candidate_run = store.get_run(args.candidate)
+        if candidate_run is None:
+            print(f"Candidate run ID {args.candidate} not found", file=sys.stderr)
+            return 1
+        if args.format in ("markdown", "md"):
+            rendered = export_comparison_markdown(baseline_run, candidate_run)
+        else:
+            delta_report = compare_runs(baseline_run, candidate_run)
+            rendered = json.dumps(delta_report, indent=2, ensure_ascii=False)
+        if args.output:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered, encoding="utf-8")
+        else:
+            print(rendered)
         return 0
 
     parser.print_help()

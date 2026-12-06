@@ -53,6 +53,24 @@ class _MockOllamaHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if self.path == "/api/ps":
+            payload = {
+                "models": [
+                    {
+                        "name": "llama3.2:latest",
+                        "model": "llama3.2:latest",
+                        "size": 2147483648,
+                        "size_vram": 2147483648,
+                    }
+                ]
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         self.send_error(404, "Not Found")
 
     def do_POST(self) -> None:
@@ -73,6 +91,15 @@ class _MockOllamaHandler(BaseHTTPRequestHandler):
             raw = (json.dumps({"error": "model 'json-error-model' not found"}) + "\n").encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if body.get("keep_alive") == 0 and body.get("stream") is False:
+            raw = json.dumps({"model": model, "done": True, "done_reason": "unload"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -130,6 +157,24 @@ class _MockOpenAIHandler(BaseHTTPRequestHandler):
                     {"id": "llamacpp-qwen-7b", "object": "model", "owned_by": "llamacpp"},
                     {"id": "llamacpp-json-only", "object": "model", "owned_by": "llamacpp"},
                 ],
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if self.path == "/api/ps":
+            payload = {
+                "models": [
+                    {
+                        "name": "llama3.2:latest",
+                        "model": "llama3.2:latest",
+                        "size": 2147483648,
+                        "size_vram": 2147483648,
+                    }
+                ]
             }
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(200)

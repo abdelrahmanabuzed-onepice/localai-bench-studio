@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
+import socket
 from typing import Any, Match
 from urllib.parse import urlsplit, urlunsplit
 
@@ -36,6 +37,7 @@ _SENSITIVE_KEYS = frozenset(
         "auth_token",
         "authorization",
         "bearer",
+        "client_secret",
         "password",
         "passwd",
         "pwd",
@@ -43,6 +45,7 @@ _SENSITIVE_KEYS = frozenset(
         "secret_key",
         "token",
         "x-api-key",
+        "x-goog-api-key",
     }
 )
 
@@ -53,25 +56,46 @@ _URL_USERINFO_RE = re.compile(
     r"@",
 )
 
-# Bearer / Basic auth headers
+# Proxy-Authorization / Authorization / Bearer / prose-safe Basic & Token headers
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+|bearer\s+)([^\s,;\"']+)"
+    r"(?i)"
+    r"("
+    r"(?:proxy-)?authorization[\"']?\s*:\s*[\"']?(?:(?:bearer|basic|token)\s+)?"
+    r"|"
+    r"\bbearer\s+"
+    r"|"
+    r"\b(?:basic|token)\s+(?=(?-i:[A-Za-z0-9._\-~+/=]*(?:[\d_\-~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
+    r")"
+    r"(?!(?:bearer|basic|token)\s+\[REDACTED\b|\[REDACTED\b)"
+    r"([^\s,;\"']+)"
 )
 
 # Common token formats
 _TOKEN_PREFIX_RE = re.compile(
-    r"\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{12,}"
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}"
+    r"|gsk_[A-Za-z0-9_-]{12,}"
+    r"|pplx-[A-Za-z0-9_-]{12,}"
+    r"|nvapi-[A-Za-z0-9_-]{12,}"
+    r"|csk-[A-Za-z0-9_-]{12,}"
+    r"|AQ\.[A-Za-z0-9_-]{16,}"
+    r"|SG\.[A-Za-z0-9._-]{16,}"
     r"|hf_[A-Za-z0-9]{12,}"
-    r"|gh[pousr]_[A-Za-z0-9]{12,}"
+    r"|github_pat_[A-Za-z0-9_]{12,}"
+    r"|gh[pousr]_[A-Za-z0-9_]{12,}"
     r"|AIza[0-9A-Za-z_-]{16,}"
+    r"|AKIA[0-9A-Z]{16}"
     r"|xox[baprs]-[0-9A-Za-z-]{10,})\b"
 )
+_WIN_USER_PATH_RE = re.compile(
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/\r\n\"']+)",
+    re.IGNORECASE,
+)
 
-# Key=value or "key": "value" patterns
+# Key=value, --flag=value, or "key": "value" patterns
 _KV_SECRET_RE = re.compile(
-    r"(?i)(?P<prefix>(?:api[_-]?key|token|secret(?:_key)?|password|passwd|pwd|auth(?:_token)?)"
-    r"\s*(?:=|:)\s*[\"']?)"
-    r"(?P<val>[^\s,\"'&;\}\]]+)"
+    r"(?i)(?P<prefix>(?:--|\b)(?:x-goog-api-key|x-api-key|apikey|api[_-]?key|client_secret|access_token|token|secret(?:_key)?|password|passwd|pwd|auth(?:_token)?)"
+    r"[\"']?\s*(?:=|:)\s*[\"']?)"
+    r"(?!\[REDACTED)(?P<val>[^\s,\"'&;\}\]]+)"
 )
 
 # IPv4 candidate (4 octets 0-255, not part of a longer dotted number)
@@ -140,8 +164,66 @@ def redact_text(text: str) -> str:
     cleaned = _AUTH_HEADER_RE.sub(rf"\g<1>{REDACTED_SECRET}", cleaned)
     cleaned = _TOKEN_PREFIX_RE.sub(REDACTED_SECRET, cleaned)
     cleaned = _KV_SECRET_RE.sub(rf"\g<prefix>{REDACTED_SECRET}", cleaned)
+    cleaned = _WIN_USER_PATH_RE.sub(rf"\1{REDACTED_USER}", cleaned)
     cleaned = _IPV4_RE.sub(_replace_ipv4, cleaned)
     cleaned = _IPV6_RE.sub(_replace_ipv6, cleaned)
+    return cleaned
+
+
+_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data", "metadata", "169.254.169.254", "100.100.100.200", "fd00:ec2::254"})
+_METADATA_IPS = frozenset({"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254"})
+_LINK_LOCAL_NETS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def _is_blocked_endpoint_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    check_addr = addr.ipv4_mapped if (isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None) else addr
+    return (
+        any(check_addr in net for net in _LINK_LOCAL_NETS)
+        or str(check_addr) in _METADATA_IPS
+        or check_addr.is_unspecified
+    )
+
+
+def validate_endpoint_url(base_url: str) -> str:
+    """Validate HTTP(S) inference endpoint URL and block cloud metadata, unspecified, CRLF/NUL, and DNS-rebinding SSRF targets."""
+    raw = base_url or ""
+    low_raw = raw.lower()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
+        raise ValueError("Endpoint URL contains invalid control characters")
+    cleaned = raw.strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("Endpoint URL must not be empty")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid HTTP(S) endpoint URL: {sanitize_url(cleaned)}")
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname or hostname in _METADATA_HOSTS or hostname.endswith(".internal"):
+        raise ValueError(f"Endpoint host rejected by metadata SSRF guard: {sanitize_url(cleaned)}")
+    try:
+        addr = ipaddress.ip_address(hostname.split("%", 1)[0])
+        if _is_blocked_endpoint_ip(addr):
+            raise ValueError(f"Endpoint IP rejected by link-local/metadata SSRF guard: {sanitize_url(cleaned)}")
+        return cleaned
+    except ValueError as exc:
+        if "SSRF guard" in str(exc):
+            raise
+
+    if hostname != "localhost":
+        try:
+            infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            raw_addr = str(info[4][0]).split("%", 1)[0]
+            try:
+                resolved = ipaddress.ip_address(raw_addr)
+            except ValueError:
+                continue
+            if _is_blocked_endpoint_ip(resolved):
+                raise ValueError(f"Resolved endpoint IP rejected by link-local/metadata SSRF guard: {sanitize_url(cleaned)}")
     return cleaned
 
 

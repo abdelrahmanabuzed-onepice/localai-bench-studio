@@ -11,7 +11,7 @@ from typing import Any, Dict, Iterator, List, Optional, Union
 from urllib.parse import urlsplit
 
 from .config import DEFAULT_DB_PATH, DEFAULT_ENDPOINTS, SQLITE_BUSY_TIMEOUT_MS
-from .redact import redact_text, sanitize_data, sanitize_url
+from .redact import redact_text, sanitize_data, sanitize_url, validate_endpoint_url
 
 
 class BenchmarkStore:
@@ -131,10 +131,7 @@ class BenchmarkStore:
             clean_provider = "openai"
         if clean_provider not in ("ollama", "openai"):
             raise ValueError(f"Unsupported provider '{clean_provider}'")
-        raw_url = (base_url or "").strip()
-        parsed = urlsplit(raw_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"Invalid HTTP(S) endpoint URL: {sanitize_url(raw_url)}")
+        raw_url = validate_endpoint_url(base_url)
         clean_url = sanitize_url(raw_url).rstrip("/")
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:

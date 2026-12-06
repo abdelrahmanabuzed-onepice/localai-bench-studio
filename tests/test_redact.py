@@ -110,3 +110,117 @@ def test_install_redact_logging_scrubs_child_logger_records():
     finally:
         root.removeHandler(handler)
         root.setLevel(old_level)
+
+
+def test_redact_modern_ai_and_oauth_tokens():
+    sample = (
+        f"groq=gsk_{'a'*20} pplx=pplx-{'b'*20} ant=sk-ant-{'c'*20} "
+        f"nim=nvapi-{'d'*20} cs=csk-{'e'*20} aq=AQ.{'f'*22} sg=SG.{'g'*20}"
+    )
+    cleaned = redact_text(sample)
+    for tok in ("gsk_", "pplx-", "sk-ant-", "nvapi-", "csk-", "AQ.", "SG."):
+        assert tok not in cleaned
+    assert cleaned.count(REDACTED_SECRET) == 7
+
+
+def test_redact_github_pat_aws_and_windows_user_paths():
+    sample = (
+        r"github_pat_1234567890abcdef1234 AKIA1234567890ABCDEF "
+        r"C:\Users\abdelrahman\models\qwen.gguf "
+        r"C:\Users\Public\shared.txt "
+        r"C:\Users\Default\cfg.json"
+    )
+    cleaned = redact_text(sample)
+    assert "github_pat_1234567890abcdef1234" not in cleaned
+    assert "AKIA1234567890ABCDEF" not in cleaned
+    assert cleaned.count(REDACTED_SECRET) == 2
+    assert r"C:\Users\[REDACTED-USER]\models\qwen.gguf" in cleaned
+    assert r"C:\Users\Public\shared.txt" in cleaned
+    assert r"C:\Users\Default\cfg.json" in cleaned
+    assert redact_text(cleaned) == cleaned
+
+
+def test_forward_slash_win_paths_x_api_key_and_metadata_ssrf_guard():
+    import pytest
+    from localai_bench.redact import validate_endpoint_url
+
+    raw = (
+        "file=C:/Users/abdelrahman/bench.sqlite pub=C:/Users/Public/ok.txt "
+        "x-api-key: keySecret99 apikey=akSecret88"
+    )
+    once = redact_text(raw)
+    twice = redact_text(once)
+    assert once == twice
+    assert "C:/Users/[REDACTED-USER]/bench.sqlite" in once
+    assert "C:/Users/Public/ok.txt" in once
+    assert "abdelrahman" not in once
+    assert "keySecret99" not in once
+    assert "akSecret88" not in once
+
+    assert validate_endpoint_url("http://127.0.0.1:11434/") == "http://127.0.0.1:11434"
+    assert validate_endpoint_url("http://192.168.1.50:8080") == "http://192.168.1.50:8080"
+    for blocked in (
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/computeMetadata/v1",
+        "http://[fe80::1]:8080",
+        "http://100.100.100.200/latest",
+        "http://127.0.0.1:11434\r\n",
+    ):
+        with pytest.raises(ValueError):
+            validate_endpoint_url(blocked)
+
+
+def test_proxy_auth_quoted_kv_prose_guard_and_dns_rebinding_ssrf(monkeypatch):
+    import socket
+    import pytest
+    from localai_bench.redact import validate_endpoint_url
+
+    sample = (
+        'Proxy-Authorization: Basic dXNlcjpwYXNz '
+        'Authorization: rawtok444 '
+        '--password=flagSecret password="qSec!" "client_secret": "sec_12345" '
+        'x-goog-api-key: goog_9988 ghs_serviceToken1234 github_pat_1234567890abcd '
+        'Basic docs explain Token bucket limits'
+    )
+    once = redact_text(sample)
+    twice = redact_text(once)
+    assert once == twice
+    assert f"Proxy-Authorization: Basic {REDACTED_SECRET}" in once
+    assert "dXNlcjpwYXNz" not in once
+    assert f"Authorization: {REDACTED_SECRET}" in once
+    assert "rawtok444" not in once
+    assert "flagSecret" not in once
+    assert f'password="{REDACTED_SECRET}"' in once
+    assert "qSec!" not in once
+    assert f'"client_secret": "{REDACTED_SECRET}"' in once
+    assert "sec_12345" not in once
+    assert "goog_9988" not in once
+    assert "ghs_serviceToken1234" not in once
+    assert "github_pat_1234567890abcd" not in once
+    assert "Basic docs explain Token bucket limits" in once
+
+    nested = sanitize_data({"client_secret": "s_123", "x-goog-api-key": "g_456"})
+    assert nested["client_secret"] == REDACTED_SECRET
+    assert nested["x-goog-api-key"] == REDACTED_SECRET
+
+    for blocked in (
+        "http://127.0.0.1:11434/%0d%0a",
+        "http://127.0.0.1:11434/%00",
+        "http://0.0.0.0:11434",
+        "http://[::]:11434",
+        "http://[fd00:ec2::254]/latest/meta-data",
+        "http://[::ffff:169.254.169.254]/latest/meta-data",
+        "http://host.internal:11434",
+    ):
+        with pytest.raises(ValueError):
+            validate_endpoint_url(blocked)
+
+    monkeypatch.setattr(
+        "localai_bench.redact.socket.getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))],
+    )
+    with pytest.raises(ValueError, match="SSRF guard"):
+        validate_endpoint_url("http://rebind.example.org:11434")
+
+
+

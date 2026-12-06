@@ -68,23 +68,34 @@ def export_markdown(run_data: Dict[str, Any]) -> str:
         "",
         "## Model Summary",
         "",
-        "| Provider | Model | Endpoint | Avg TTFT (ms) | Avg Total (ms) | Avg Tok/s | Avg Chars/s | OK / Runs |",
+        "| Provider | Model | Endpoint | Avg / P95 TTFT (ms) | Avg / P95 Total (ms) | Avg Tok/s | Avg Chars/s | OK / Runs |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     for row in model_summary:
         ttft = row.get("avg_ttft_ms")
+        p95_ttft = row.get("p95_ttft_ms")
         total = row.get("avg_total_ms")
+        p95_total = row.get("p95_total_ms")
+        ttft_cell = f"{ttft} / {p95_ttft}" if ttft is not None else "-"
+        total_cell = f"{total} / {p95_total}" if total is not None else "-"
         lines.append(
             f"| {_md_cell(row.get('provider', ''))} "
             f"| `{_md_cell(row.get('model', ''))}` "
             f"| `{_md_cell(row.get('endpoint_url', ''))}` "
-            f"| {ttft if ttft is not None else '-'} "
-            f"| {total if total is not None else '-'} "
+            f"| {ttft_cell} "
+            f"| {total_cell} "
             f"| {row.get('avg_tokens_per_sec', 0.0)} "
             f"| {row.get('avg_chars_per_sec', 0.0)} "
             f"| {row.get('ok_count', 0)} / {row.get('runs', 0)} |"
         )
+
+    rec = comparison.get("recommended_model")
+    if rec:
+        lines.extend([
+            "",
+            f"- **Recommended Model:** `{_md_cell(rec.get('model', ''))}` ({_md_cell(rec.get('provider', ''))}) — {rec.get('avg_tokens_per_sec', 0.0)} tok/s, {rec.get('success_rate_pct', 0.0)}% success",
+        ])
 
     lines.extend(["", "## Side-by-Side Prompt Comparison", ""])
 
@@ -134,7 +145,7 @@ def export_markdown(run_data: Dict[str, Any]) -> str:
     return redact_text("\n".join(lines).rstrip() + "\n")
 
 
-def export_csv(run_data: Dict[str, Any]) -> str:
+def export_csv(run_data: Dict[str, Any], *, bom: bool = False) -> str:
     """Serialize benchmark run entries as redacted, CSV-injection-safe CSV."""
     data = _prepare_run_payload(run_data)
     buf = io.StringIO()
@@ -156,8 +167,9 @@ def export_csv(run_data: Dict[str, Any]) -> str:
     writer.writeheader()
 
     def _safe_cell(val: Any) -> str:
-        s = redact_text(str("" if val is None else val))
-        if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        s = redact_text(str("" if val is None else val)).replace("\r\n", "\n")
+        stripped = s.lstrip(" \t\r\n")
+        if s and (s[0] in ("\t", "\r", "\n") or (stripped and stripped[0] in ("=", "+", "-", "@"))):
             return "'" + s
         return s
 
@@ -178,7 +190,8 @@ def export_csv(run_data: Dict[str, Any]) -> str:
                 "token_source": _safe_cell(entry.get("token_source")),
             }
         )
-    return redact_text(buf.getvalue())
+    out = redact_text(buf.getvalue())
+    return ("\ufeff" + out) if bom else out
 
 
 def compare_runs(baseline_run: Dict[str, Any], candidate_run: Dict[str, Any]) -> Dict[str, Any]:
@@ -230,6 +243,41 @@ def compare_runs(baseline_run: Dict[str, Any], candidate_run: Dict[str, Any]) ->
             "models": deltas,
         }
     )
+
+
+def export_comparison_markdown(baseline_run: Dict[str, Any], candidate_run: Dict[str, Any]) -> str:
+    """Render a redacted Markdown comparison diff between baseline and candidate runs."""
+    diff = compare_runs(baseline_run, candidate_run)
+    lines = [
+        "# Benchmark Run Comparison",
+        "",
+        f"- **Baseline Run ID:** `{diff.get('baseline_id')}`",
+        f"- **Candidate Run ID:** `{diff.get('candidate_id')}`",
+        "",
+        "| Provider | Model | Baseline Tok/s | Candidate Tok/s | Delta % | TTFT Delta (ms) | Verdict |",
+        "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for row in diff.get("models") or []:
+        pct = row.get("tps_delta_pct")
+        ttft_d = row.get("ttft_delta_ms")
+        if pct is None:
+            verdict = "N/A"
+        elif pct > 2.0:
+            verdict = "FASTER"
+        elif pct < -2.0:
+            verdict = "REGRESSION"
+        else:
+            verdict = "UNCHANGED"
+        lines.append(
+            f"| {_md_cell(row.get('provider', ''))} "
+            f"| `{_md_cell(row.get('model', ''))}` "
+            f"| {row.get('baseline_tps') if row.get('baseline_tps') is not None else '-'} "
+            f"| {row.get('candidate_tps') if row.get('candidate_tps') is not None else '-'} "
+            f"| {f'{pct:+.2f}%' if pct is not None else '-'} "
+            f"| {f'{ttft_d:+.2f}' if ttft_d is not None else '-'} "
+            f"| {verdict} |"
+        )
+    return redact_text("\n".join(lines).rstrip() + "\n")
 
 
 def write_export(

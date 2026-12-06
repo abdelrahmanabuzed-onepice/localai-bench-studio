@@ -5,7 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from localai_bench.exporter import compare_runs, export_csv, export_json, export_markdown, write_export
+from localai_bench.exporter import (
+    compare_runs,
+    export_comparison_markdown,
+    export_csv,
+    export_json,
+    export_markdown,
+    write_export,
+)
 from localai_bench.redact import REDACTED_IP, REDACTED_SECRET
 from localai_bench.storage import BenchmarkStore
 
@@ -150,3 +157,31 @@ def test_markdown_escaping_and_concurrent_wal_writes(tmp_path: Path):
     assert "model\\|v1" in md
     assert "````text" in md
     assert "```python" in md
+
+
+def test_p95_percentile_stats_recommendation_and_comparison_markdown():
+    from localai_bench.benchmark import build_comparison_matrix
+
+    base_results = [
+        {"provider": "ollama", "endpoint_url": "http://127.0.0.1:11434", "model": "qwen2.5:7b", "prompt_id": "p1", "ttft_ms": 100.0, "total_ms": 500.0, "tokens_out": 20, "tokens_per_sec": 40.0, "chars_per_sec": 160.0, "status": "ok"},
+        {"provider": "ollama", "endpoint_url": "http://127.0.0.1:11434", "model": "qwen2.5:7b", "prompt_id": "p2", "ttft_ms": 200.0, "total_ms": 1000.0, "tokens_out": 20, "tokens_per_sec": 20.0, "chars_per_sec": 80.0, "status": "ok"},
+        {"provider": "ollama", "endpoint_url": "http://127.0.0.1:11434", "model": "dolphin-llama3", "prompt_id": "p1", "ttft_ms": 150.0, "total_ms": 900.0, "tokens_out": 0, "tokens_per_sec": 0.0, "chars_per_sec": 0.0, "status": "error"},
+    ]
+    cand_results = [
+        {"provider": "ollama", "endpoint_url": "http://127.0.0.1:11434", "model": "qwen2.5:7b", "prompt_id": "p1", "ttft_ms": 60.0, "total_ms": 300.0, "tokens_out": 20, "tokens_per_sec": 60.0, "chars_per_sec": 240.0, "status": "ok"},
+    ]
+    mat = build_comparison_matrix(base_results)
+    qwen_row = next(r for r in mat["model_summary"] if r["model"] == "qwen2.5:7b")
+    assert qwen_row["p95_ttft_ms"] == 195.0
+    assert qwen_row["p95_total_ms"] == 975.0
+    assert qwen_row["success_rate_pct"] == 100.0
+    assert mat["recommended_model"]["model"] == "qwen2.5:7b"
+
+    diff_md = export_comparison_markdown(
+        {"id": 1, "results": base_results},
+        {"id": 2, "results": cand_results},
+    )
+    assert "Benchmark Run Comparison" in diff_md
+    assert "qwen2.5:7b" in diff_md
+    assert "FASTER" in diff_md
+

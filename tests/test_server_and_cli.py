@@ -221,6 +221,47 @@ def test_cli_commands(tmp_path: Path, capsys, mock_ollama_url, offline_url):
     md_stdout = capsys.readouterr().out
     assert "# CLI Benchmark Run" in md_stdout
 
+    # New CSV export and --prompt-file + compare subcommands
+    assert cli.main(["export", "--run-id", str(run_id), "--format", "csv", "--db", str(db_path)]) == 0
+    csv_stdout = capsys.readouterr().out
+    assert "provider,model," in csv_stdout
+    assert "llama3.2:latest" in csv_stdout
+
+    ar_prompt_file = tmp_path / "ar_prompt.txt"
+    ar_prompt_file.write_text("اشرح الفرق بين TLS و mTLS بإيجاز.", encoding="utf-8")
+    csv_out = tmp_path / "cli_report.csv"
+    assert (
+        cli.main(
+            [
+                "bench",
+                "--provider",
+                "ollama",
+                "--url",
+                mock_ollama_url,
+                "--model",
+                "llama3.2:latest",
+                "--prompt-file",
+                str(ar_prompt_file),
+                "--db",
+                str(db_path),
+                "--export-csv",
+                str(csv_out),
+            ]
+        )
+        == 0
+    )
+    run_id_2 = json.loads(capsys.readouterr().out)["id"]
+    assert csv_out.is_file() and "ar_prompt" in csv_out.read_text(encoding="utf-8")
+
+    assert cli.main(["compare", "--baseline", str(run_id), "--candidate", str(run_id_2), "--db", str(db_path)]) == 0
+    cmp_out = json.loads(capsys.readouterr().out)
+    assert cmp_out["baseline_id"] == run_id
+    assert cmp_out["candidate_id"] == run_id_2
+    assert len(cmp_out["models"]) >= 1
+
+    assert cli.main(["compare", "--baseline", str(run_id), "--candidate", "999999", "--db", str(db_path)]) == 1
+    capsys.readouterr()
+
 
 def test_live_uvicorn_localhost_startup(tmp_path: Path):
     import socket
@@ -265,4 +306,142 @@ def test_live_uvicorn_localhost_startup(tmp_path: Path):
         assert healthy, "Live uvicorn server failed to become healthy"
     finally:
         proc.terminate()
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=5)
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+
+def test_security_headers_vulkan_telemetry_and_arabic_token_estimate(tmp_path: Path, monkeypatch):
+    from localai_bench.clients import estimate_tokens
+
+    monkeypatch.setenv("OLLAMA_IGPU_ENABLE", "1")
+    app = create_app(db_path=tmp_path / "sec.sqlite")
+    client = TestClient(app)
+
+    sys_res = client.get("/api/system")
+    assert sys_res.status_code == 200
+    assert sys_res.headers.get("X-Content-Type-Options") == "nosniff"
+    assert sys_res.headers.get("X-Frame-Options") == "DENY"
+    assert sys_res.headers.get("Referrer-Policy") == "no-referrer"
+    assert sys_res.headers.get("Cross-Origin-Opener-Policy") == "same-origin"
+    assert "frame-ancestors 'none'" in sys_res.headers.get("Content-Security-Policy", "")
+    assert sys_res.headers.get("Cache-Control") == "no-store"
+
+    payload = sys_res.json()
+    assert "vulkan_runtime_present" in payload
+    assert payload["ollama_igpu_enable"] is True
+
+    ar_text = "مرحبا بالعالم اختبار الأداء للنموذج المحلي"
+    assert estimate_tokens(ar_text) > estimate_tokens("a" * len(ar_text))
+
+
+def test_csv_bom_and_spaced_formula_neutralization(tmp_path: Path, mock_ollama_url):
+    from localai_bench.exporter import export_csv
+
+    app = create_app(db_path=tmp_path / "bom.sqlite")
+    client = TestClient(app)
+    res = client.post(
+        "/api/benchmark",
+        json={
+            "title": "Formula Run",
+            "targets": [{"provider": "ollama", "base_url": mock_ollama_url, "model": "llama3.2:latest"}],
+            "prompts": [{"id": "p1", "label": "  =CMD()", "text": "hi"}],
+        },
+    )
+    assert res.status_code == 200
+    run_id = res.json()["id"]
+
+    bom_res = client.get(f"/api/runs/{run_id}/export?format=csv&bom=true")
+    assert bom_res.status_code == 200
+    assert bom_res.content.startswith(b"\xef\xbb\xbf")
+    assert "'  =CMD()" in bom_res.text
+
+    multiline = export_csv({"id": 1, "results": [{"provider": "ollama", "model": "m", "prompt_label": "a\r\nb", "status": "ok"}]})
+    assert "a\nb" in multiline and "a\r\nb" not in multiline
+
+
+def test_ui_polish_and_benchmark_guard_http_503(tmp_path: Path, mock_ollama_url, monkeypatch):
+    app = create_app(db_path=tmp_path / "guard.sqlite")
+    client = TestClient(app)
+
+    home_html = client.get("/").text
+    assert 'aria-live="polite"' in home_html
+    assert 'id="sys-ram-pill"' in home_html
+
+    css_text = client.get("/static/styles.css").text
+    assert "prefers-reduced-motion: reduce" in css_text
+    assert "font-variant-numeric: tabular-nums" in css_text
+    assert "text-wrap: balance" in css_text
+    assert ":focus-visible" in css_text
+
+    health = client.get("/api/health").json()
+    assert health["limits"]["max_concurrent_benchmarks"] >= 1
+    assert health["limits"]["max_ram_pct"] >= health["limits"]["warn_ram_pct"]
+
+    assert "headroom_level" in client.get("/api/system").json()
+
+    monkeypatch.setattr(
+        "localai_bench.benchmark.check_memory_headroom",
+        lambda **kwargs: {
+            "ok": False,
+            "level": "critical",
+            "ram_percent": 97.5,
+            "ram_available_gb": 0.4,
+            "warn_ram_pct": 85.0,
+            "threshold_pct": 92.0,
+        },
+    )
+    blocked = client.post(
+        "/api/benchmark",
+        json={
+            "title": "Blocked by RAM guard",
+            "targets": [{"provider": "ollama", "base_url": mock_ollama_url, "model": "llama3.2:latest"}],
+            "prompts": [{"id": "p1", "label": "P", "text": "hi"}],
+        },
+    )
+    assert blocked.status_code == 503
+    assert "safety threshold" in blocked.json()["detail"]
+
+
+def test_ollama_vram_ps_telemetry_unload_endpoint_and_metadata_ssrf(tmp_path: Path, mock_ollama_url):
+    app = create_app(db_path=tmp_path / "vram.sqlite")
+    client = TestClient(app)
+
+    # Probe returns live running_models + vram_allocated_mb from /api/ps
+    probe = client.post(
+        "/api/probe",
+        json={"endpoints": [{"name": "Mock Ollama", "provider": "ollama", "base_url": mock_ollama_url}]},
+    )
+    assert probe.status_code == 200
+    ep = probe.json()["endpoints"][0]
+    assert ep["online"] is True
+    assert ep["vram_allocated_mb"] == 2048.0
+    assert ep["running_models"][0]["name"] == "llama3.2:latest"
+    assert ep["running_models"][0]["gpu_offload_pct"] == 100.0
+
+    # Active VRAM unload via /api/unload
+    unload_ok = client.post(
+        "/api/unload",
+        json={"base_url": mock_ollama_url, "model": "llama3.2:latest"},
+    )
+    assert unload_ok.status_code == 200
+    assert unload_ok.json()["unloaded"] is True
+    assert unload_ok.json()["model"] == "llama3.2:latest"
+
+    # Cloud metadata SSRF rejected cleanly at endpoint creation, probe, and unload
+    ssrf_ep = client.post(
+        "/api/endpoints",
+        json={"name": "Metadata", "provider": "ollama", "base_url": "http://169.254.169.254"},
+    )
+    assert ssrf_ep.status_code == 400
+    ssrf_unload = client.post(
+        "/api/unload",
+        json={"base_url": "http://metadata.google.internal", "model": "llama3.2:latest"},
+    )
+    assert ssrf_unload.status_code == 400
+
+

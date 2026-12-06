@@ -157,3 +157,40 @@ def test_http_500_and_validation_edge_cases(mock_ollama_url, mock_openai_url):
             targets=[{"provider": "ollama", "base_url": mock_ollama_url, "model": "llama3.2:latest"}],
             prompts=[{"id": "p1", "label": "P", "text": "   "}],
         )
+
+
+def test_stream_output_truncation_and_memory_guard(mock_ollama_url):
+    import pytest
+
+    from localai_bench.benchmark import BenchmarkGuardError, check_memory_headroom
+    from localai_bench.clients import _build_client_timeout
+
+    timeout_cfg = _build_client_timeout(60.0)
+    assert timeout_cfg.connect == 5.0
+    assert timeout_cfg.read == 60.0
+
+    capped = generate_prompt(
+        "ollama",
+        mock_ollama_url,
+        "llama3.2:latest",
+        "Check output bound",
+        max_output_chars=12,
+    )
+    assert capped["status"] == "ok"
+    assert capped["output_truncated"] is True
+    assert len(capped["output_text"]) <= 12
+
+    warn_state = check_memory_headroom(
+        max_ram_pct=92.0,
+        warn_ram_pct=85.0,
+        snapshot={"ram_percent": 87.5, "ram_available_gb": 2.4},
+    )
+    assert warn_state["ok"] is True
+    assert warn_state["level"] == "warn"
+
+    with pytest.raises(BenchmarkGuardError):
+        run_benchmark(
+            targets=[{"provider": "ollama", "base_url": mock_ollama_url, "model": "llama3.2:latest"}],
+            prompts=[{"id": "p1", "label": "P", "text": "Guard test"}],
+            max_ram_pct=1.0,
+        )

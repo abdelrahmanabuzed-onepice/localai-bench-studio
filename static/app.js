@@ -11,6 +11,7 @@
     sysOs: document.getElementById("sys-os"),
     sysCpu: document.getElementById("sys-cpu"),
     sysRam: document.getElementById("sys-ram"),
+    sysRamPill: document.getElementById("sys-ram-pill"),
     btnProbeAll: document.getElementById("btn-probe-all"),
     endpointsList: document.getElementById("endpoints-list"),
     selectedCount: document.getElementById("selected-count"),
@@ -367,6 +368,14 @@
       els.sysOs.textContent = `${s.os} (Py ${s.python_version})`;
       els.sysCpu.textContent = s.cpu_percent !== null ? `${s.cpu_percent}% (${s.cpu_count_logical}c)` : `${s.cpu_count_logical || "?"}c`;
       els.sysRam.textContent = s.ram_total_gb !== null ? `${s.ram_used_gb}/${s.ram_total_gb} GB` : "n/a";
+      if (els.sysRamPill) {
+        els.sysRamPill.classList.remove("pill-warn", "pill-critical");
+        if (s.headroom_level === "warn") {
+          els.sysRamPill.classList.add("pill-warn");
+        } else if (s.headroom_level === "critical") {
+          els.sysRamPill.classList.add("pill-critical");
+        }
+      }
     } catch (_) {
       els.sysOs.textContent = "unavailable";
     }
