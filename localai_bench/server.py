@@ -107,6 +107,8 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
         if not request.url.path.startswith(("/docs", "/redoc", "/openapi.json")):
             response.headers.setdefault(
                 "Content-Security-Policy",

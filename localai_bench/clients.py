@@ -65,8 +65,11 @@ def _append_chunk_bounded(
 
 def _build_headers(api_key: Optional[str]) -> Dict[str, str]:
     headers = {"Accept": "application/json"}
-    if api_key and api_key.strip():
-        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    if api_key is not None:
+        if any(ch in api_key for ch in ("\r", "\n", "\x00")):
+            raise ValueError("API key contains forbidden control characters")
+        if api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
     return headers
 
 
@@ -95,13 +98,13 @@ def probe_endpoint(
             "error": redact_text(str(exc)),
         }
 
-    headers = _build_headers(api_key)
     models: List[Dict[str, Any]] = []
     running_models: List[Dict[str, Any]] = []
     vram_allocated_mb = 0.0
 
     try:
-        with httpx.Client(timeout=_build_client_timeout(timeout)) as client:
+        headers = _build_headers(api_key)
+        with httpx.Client(timeout=_build_client_timeout(timeout), follow_redirects=False) as client:
             if prov == "ollama":
                 resp = client.get(f"{normalized}/api/tags", headers=headers)
                 resp.raise_for_status()
@@ -139,8 +142,8 @@ def probe_endpoint(
                                     "gpu_offload_pct": offload_pct,
                                 }
                             )
-                except Exception:
-                    pass
+                except Exception as ps_exc:
+                    logger.debug("Optional Ollama /api/ps telemetry skipped: %s", redact_text(str(ps_exc)))
             elif prov in ("openai", "llamacpp", "llama.cpp"):
                 prov = "openai"
                 resp = client.get(f"{normalized}/v1/models", headers=headers)
@@ -211,9 +214,6 @@ def generate_prompt(
     except ValueError as exc:
         return _error_result(prov, safe_url, model, redact_text(str(exc)), 0.0)
 
-    headers = _build_headers(api_key)
-    headers["Content-Type"] = "application/json"
-
     start = time.perf_counter()
     first_token_at: Optional[float] = None
     chunks: List[str] = []
@@ -223,7 +223,9 @@ def generate_prompt(
     reported_tps: Optional[float] = None
 
     try:
-        with httpx.Client(timeout=_build_client_timeout(timeout)) as client:
+        headers = _build_headers(api_key)
+        headers["Content-Type"] = "application/json"
+        with httpx.Client(timeout=_build_client_timeout(timeout), follow_redirects=False) as client:
             if prov == "ollama":
                 body = {
                     "model": model,
@@ -382,7 +384,7 @@ def unload_ollama_model(
     safe_url = sanitize_url(normalized)
     headers = _build_headers(api_key)
     headers["Content-Type"] = "application/json"
-    with httpx.Client(timeout=_build_client_timeout(timeout)) as client:
+    with httpx.Client(timeout=_build_client_timeout(timeout), follow_redirects=False) as client:
         resp = client.post(
             f"{normalized}/api/generate",
             headers=headers,

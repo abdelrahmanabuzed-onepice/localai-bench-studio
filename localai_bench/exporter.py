@@ -45,7 +45,7 @@ def export_markdown(run_data: Dict[str, Any]) -> str:
     prompts = comparison.get("prompts") or []
 
     lines = [
-        f"# {data.get('title') or 'LocalAI Bench Studio Report'}",
+        f"# {_md_cell(data.get('title') or 'LocalAI Bench Studio Report')}",
         "",
         f"- **Run ID:** `{data.get('id') if data.get('id') is not None else 'ephemeral'}`",
         f"- **Created (UTC):** `{data.get('created_at', '')}`",
@@ -100,15 +100,15 @@ def export_markdown(run_data: Dict[str, Any]) -> str:
     lines.extend(["", "## Side-by-Side Prompt Comparison", ""])
 
     for p in prompts:
-        lines.append(f"### Prompt: {p.get('prompt_label', p.get('prompt_id', 'Prompt'))}")
+        lines.append(f"### Prompt: {_md_cell(p.get('prompt_label') or p.get('prompt_id') or 'Prompt')}")
         lines.append("")
         prompt_quote = "\n".join(f"> {line}" for line in str(p.get("prompt_text", "")).splitlines() or [""])
         lines.append(prompt_quote)
         lines.append("")
         if p.get("fastest_tps_model"):
-            lines.append(f"- **Fastest Throughput:** `{p['fastest_tps_model']}`")
+            lines.append(f"- **Fastest Throughput:** `{_md_cell(p['fastest_tps_model'])}`")
         if p.get("lowest_ttft_model"):
-            lines.append(f"- **Lowest TTFT:** `{p['lowest_ttft_model']}`")
+            lines.append(f"- **Lowest TTFT:** `{_md_cell(p['lowest_ttft_model'])}`")
         lines.append("")
         lines.append(
             "| Provider | Model | Status | TTFT (ms) | Total (ms) | Tokens | Tok/s | Chars/s | Source |"
@@ -129,7 +129,7 @@ def export_markdown(run_data: Dict[str, Any]) -> str:
             )
         lines.append("")
         for entry in p.get("entries") or []:
-            lines.append(f"#### Output — `{entry.get('model', '')}` ({entry.get('provider', '')})")
+            lines.append(f"#### Output — `{_md_cell(entry.get('model', ''))}` ({_md_cell(entry.get('provider', ''))})")
             if entry.get("status") == "ok":
                 out_text = entry.get("output_text") or ""
                 fence = _safe_fence(out_text)
@@ -139,7 +139,7 @@ def export_markdown(run_data: Dict[str, Any]) -> str:
                 lines.append(fence)
             else:
                 lines.append("")
-                lines.append(f"Error: `{entry.get('error') or 'unknown error'}`")
+                lines.append(f"Error: `{_md_cell(entry.get('error') or 'unknown error')}`")
             lines.append("")
 
     return redact_text("\n".join(lines).rstrip() + "\n")

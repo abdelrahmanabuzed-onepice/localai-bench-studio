@@ -445,3 +445,67 @@ def test_ollama_vram_ps_telemetry_unload_endpoint_and_metadata_ssrf(tmp_path: Pa
     assert ssrf_unload.status_code == 400
 
 
+def test_security_headers_no_redirect_ssrf_leak_and_md_injection_guard(tmp_path: Path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from localai_bench.clients import probe_endpoint
+    from localai_bench.exporter import export_markdown
+
+    app = create_app(db_path=tmp_path / "sec.sqlite")
+    client = TestClient(app)
+    root_resp = client.get("/")
+    assert root_resp.headers["cross-origin-resource-policy"] == "same-origin"
+    assert root_resp.headers["x-permitted-cross-domain-policies"] == "none"
+
+    bad_crlf = probe_endpoint("Bad", "ollama", "http://127.0.0.1:11434", api_key="abc\r\nX-Evil: 1")
+    assert bad_crlf["online"] is False
+    assert "control characters" in bad_crlf["error"]
+
+    seen_auth: list[str] = []
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            seen_auth.append(self.headers.get("Authorization", ""))
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    t = threading.Thread(target=srv.handle_request, daemon=True)
+    t.start()
+    try:
+        res = probe_endpoint(
+            "RedirectTrap",
+            "ollama",
+            f"http://127.0.0.1:{srv.server_address[1]}",
+            api_key="sk-secret-redirect-check",
+            timeout=2.0,
+        )
+        assert res["online"] is False
+        assert "302" in str(res.get("error") or "")
+        assert "sk-secret-redirect-check" not in str(res.get("error") or "")
+        assert seen_auth == ["Bearer sk-secret-redirect-check"]
+    finally:
+        t.join(timeout=2.0)
+        srv.server_close()
+
+    md = export_markdown({
+        "title": "Run\n# InjectedTitle",
+        "results": [
+            {
+                "provider": "ollama",
+                "model": "llama\n## EvilHeader",
+                "prompt_label": "Prompt\n## Split",
+                "status": "ok",
+                "output_text": "clean",
+            }
+        ],
+    })
+    assert "\n# InjectedTitle" not in md
+    assert "\n## EvilHeader" not in md
+    assert "\n## Split" not in md
+
+

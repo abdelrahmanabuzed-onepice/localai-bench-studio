@@ -223,4 +223,21 @@ def test_proxy_auth_quoted_kv_prose_guard_and_dns_rebinding_ssrf(monkeypatch):
         validate_endpoint_url("http://rebind.example.org:11434")
 
 
+def test_linux_home_refresh_token_and_onion_localdomain_ssrf():
+    import pytest
+    from localai_bench.redact import REDACTED_USER, validate_endpoint_url
+
+    raw = "linux=/home/abdelrahman/.ollama/key refresh_token=rt_secret_99"
+    once = redact_text(raw)
+    assert once == redact_text(once)
+    assert f"/home/{REDACTED_USER}/.ollama/key" in once
+    assert "abdelrahman" not in once
+    assert "rt_secret_99" not in once
+    assert sanitize_data({"refresh_token": "abc"})["refresh_token"] == REDACTED_SECRET
+
+    for blocked in ("http://node.onion:11434", "http://box.localdomain:11434", "http://nas.home.arpa:11434"):
+        with pytest.raises(ValueError, match="SSRF guard"):
+            validate_endpoint_url(blocked)
+
+
 

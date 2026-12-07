@@ -41,6 +41,7 @@ _SENSITIVE_KEYS = frozenset(
         "password",
         "passwd",
         "pwd",
+        "refresh_token",
         "secret",
         "secret_key",
         "token",
@@ -90,10 +91,13 @@ _WIN_USER_PATH_RE = re.compile(
     r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/\r\n\"']+)",
     re.IGNORECASE,
 )
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!\[REDACTED-USER\])([^/\s\\:*?\"<>|\r\n]+)"
+)
 
 # Key=value, --flag=value, or "key": "value" patterns
 _KV_SECRET_RE = re.compile(
-    r"(?i)(?P<prefix>(?:--|\b)(?:x-goog-api-key|x-api-key|apikey|api[_-]?key|client_secret|access_token|token|secret(?:_key)?|password|passwd|pwd|auth(?:_token)?)"
+    r"(?i)(?P<prefix>(?:--|\b)(?:x-goog-api-key|x-api-key|apikey|api[_-]?key|client_secret|access_token|refresh_token|token|secret(?:_key)?|password|passwd|pwd|auth(?:_token)?)"
     r"[\"']?\s*(?:=|:)\s*[\"']?)"
     r"(?!\[REDACTED)(?P<val>[^\s,\"'&;\}\]]+)"
 )
@@ -165,6 +169,7 @@ def redact_text(text: str) -> str:
     cleaned = _TOKEN_PREFIX_RE.sub(REDACTED_SECRET, cleaned)
     cleaned = _KV_SECRET_RE.sub(rf"\g<prefix>{REDACTED_SECRET}", cleaned)
     cleaned = _WIN_USER_PATH_RE.sub(rf"\1{REDACTED_USER}", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(rf"\1{REDACTED_USER}", cleaned)
     cleaned = _IPV4_RE.sub(_replace_ipv4, cleaned)
     cleaned = _IPV6_RE.sub(_replace_ipv6, cleaned)
     return cleaned
@@ -200,7 +205,7 @@ def validate_endpoint_url(base_url: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"Invalid HTTP(S) endpoint URL: {sanitize_url(cleaned)}")
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not hostname or hostname in _METADATA_HOSTS or hostname.endswith(".internal"):
+    if not hostname or hostname in _METADATA_HOSTS or hostname.endswith((".internal", ".onion", ".localdomain", ".home.arpa")):
         raise ValueError(f"Endpoint host rejected by metadata SSRF guard: {sanitize_url(cleaned)}")
     try:
         addr = ipaddress.ip_address(hostname.split("%", 1)[0])
