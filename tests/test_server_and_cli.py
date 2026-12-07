@@ -509,3 +509,62 @@ def test_security_headers_no_redirect_ssrf_leak_and_md_injection_guard(tmp_path:
     assert "\n## Split" not in md
 
 
+def test_path_id_bounds_endpoint_redaction_backtick_md_and_nbsp_csv_guards(tmp_path: Path):
+    from localai_bench.exporter import export_csv, export_markdown
+
+    app = create_app(db_path=tmp_path / "cycle228.sqlite")
+    client = TestClient(app)
+
+    # Positive ID path validation on endpoints and runs
+    assert client.delete("/api/endpoints/0").status_code == 422
+    assert client.get("/api/runs/0").status_code == 422
+    assert client.delete("/api/runs/-1").status_code == 422
+    assert client.get("/api/runs/0/export?format=json").status_code == 422
+
+    # Endpoint payloads sanitize public IPs cleanly while preserving local hosts
+    added = client.post(
+        "/api/endpoints",
+        json={"name": "PublicProbe", "provider": "ollama", "base_url": "http://203.0.113.20:11434"},
+    )
+    assert added.status_code == 200
+    assert "203.0.113.20" not in added.text
+    assert "[REDACTED-IP]" in added.text
+
+    listed = client.get("/api/endpoints")
+    assert listed.status_code == 200
+    assert "203.0.113.20" not in listed.text
+
+    # Markdown inline-code cells strip backticks and CSV neutralizes NBSP/vertical-tab formulas
+    md = export_markdown(
+        {
+            "title": "Check `code`",
+            "results": [
+                {
+                    "provider": "ollama",
+                    "model": "qwen`evil",
+                    "endpoint_url": "http://127.0.0.1:11434",
+                    "prompt_label": "P",
+                    "status": "error",
+                    "error": "failed on `bad`",
+                }
+            ],
+        }
+    )
+    assert "`qwen`evil`" not in md
+    assert "`failed on `bad``" not in md
+    assert "'evil" in md and "'bad'" in md
+
+    csv_out = export_csv(
+        {
+            "id": 9,
+            "results": [
+                {"provider": "ollama", "model": "\u00a0=1+1", "status": "ok"},
+                {"provider": "ollama", "model": "\x0b=CMD()", "status": "ok"},
+            ],
+        }
+    )
+    assert "'\u00a0=1+1" in csv_out
+    assert "'\x0b=CMD()" in csv_out
+
+
+

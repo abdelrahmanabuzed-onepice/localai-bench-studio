@@ -34,16 +34,23 @@ _SENSITIVE_KEYS = frozenset(
         "api_key",
         "apikey",
         "access_token",
+        "access-token",
         "auth_token",
+        "auth-token",
         "authorization",
         "bearer",
         "client_secret",
+        "client-secret",
         "password",
         "passwd",
+        "private_key",
+        "private-key",
         "pwd",
         "refresh_token",
+        "refresh-token",
         "secret",
         "secret_key",
+        "secret-key",
         "token",
         "x-api-key",
         "x-goog-api-key",
@@ -78,9 +85,9 @@ _TOKEN_PREFIX_RE = re.compile(
     r"|pplx-[A-Za-z0-9_-]{12,}"
     r"|nvapi-[A-Za-z0-9_-]{12,}"
     r"|csk-[A-Za-z0-9_-]{12,}"
-    r"|AQ\.[A-Za-z0-9_-]{16,}"
-    r"|SG\.[A-Za-z0-9._-]{16,}"
-    r"|hf_[A-Za-z0-9]{12,}"
+    r"|AQ\.[A-Za-z0-9_-]{12,}"
+    r"|SG\.[A-Za-z0-9._-]{12,}"
+    r"|hf_[A-Za-z0-9_-]{12,}"
     r"|github_pat_[A-Za-z0-9_]{12,}"
     r"|gh[pousr]_[A-Za-z0-9_]{12,}"
     r"|AIza[0-9A-Za-z_-]{16,}"
@@ -88,16 +95,19 @@ _TOKEN_PREFIX_RE = re.compile(
     r"|xox[baprs]-[0-9A-Za-z-]{10,})\b"
 )
 _WIN_USER_PATH_RE = re.compile(
-    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/\r\n\"']+)",
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|<USER>|\[REDACTED-USER\])(?:[\\/;>\"']|$))([^\\/:*?\"<>|\r\n';]+)",
     re.IGNORECASE,
 )
 _LINUX_HOME_PATH_RE = re.compile(
-    r"(/home/)(?!\[REDACTED-USER\])([^/\s\\:*?\"<>|\r\n]+)"
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|;|>|$))([^/\s\\:*?\"<>|\r\n';]+)"
 )
 
-# Key=value, --flag=value, or "key": "value" patterns
+# Key=value, --flag=value, --flag value, or "key": "value" patterns
 _KV_SECRET_RE = re.compile(
-    r"(?i)(?P<prefix>(?:--|\b)(?:x-goog-api-key|x-api-key|apikey|api[_-]?key|client_secret|access_token|refresh_token|token|secret(?:_key)?|password|passwd|pwd|auth(?:_token)?)"
+    r"(?i)(?P<prefix>"
+    r"--(?:x-goog-api-key|x-api-key|apikey|api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|private[_-]?key|token|secret(?:[_-]?key)?|password|passwd|pwd|auth(?:[_-]?token)?)"
+    r"(?:[\"']?\s*(?:=|:)\s*[\"']?|\s+(?![\"']?\[REDACTED\b))"
+    r"|\b(?:x-goog-api-key|x-api-key|apikey|api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|private[_-]?key|token|secret(?:[_-]?key)?|password|passwd|pwd|auth(?:[_-]?token)?)"
     r"[\"']?\s*(?:=|:)\s*[\"']?)"
     r"(?!\[REDACTED)(?P<val>[^\s,\"'&;\}\]]+)"
 )
@@ -189,11 +199,12 @@ def _is_blocked_endpoint_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address)
         any(check_addr in net for net in _LINK_LOCAL_NETS)
         or str(check_addr) in _METADATA_IPS
         or check_addr.is_unspecified
+        or check_addr.is_multicast
     )
 
 
 def validate_endpoint_url(base_url: str) -> str:
-    """Validate HTTP(S) inference endpoint URL and block cloud metadata, unspecified, CRLF/NUL, and DNS-rebinding SSRF targets."""
+    """Validate HTTP(S) inference endpoint URL and block cloud metadata, unspecified, multicast, CRLF/NUL, and DNS-rebinding SSRF targets."""
     raw = base_url or ""
     low_raw = raw.lower()
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
@@ -201,11 +212,14 @@ def validate_endpoint_url(base_url: str) -> str:
     cleaned = raw.strip().rstrip("/")
     if not cleaned:
         raise ValueError("Endpoint URL must not be empty")
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Malformed HTTP(S) endpoint URL: {sanitize_url(cleaned)}") from exc
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"Invalid HTTP(S) endpoint URL: {sanitize_url(cleaned)}")
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not hostname or hostname in _METADATA_HOSTS or hostname.endswith((".internal", ".onion", ".localdomain", ".home.arpa")):
+    if not hostname or hostname in _METADATA_HOSTS or hostname.endswith((".internal", ".onion", ".localdomain", ".home.arpa", ".lan", ".arpa", ".invalid")):
         raise ValueError(f"Endpoint host rejected by metadata SSRF guard: {sanitize_url(cleaned)}")
     try:
         addr = ipaddress.ip_address(hostname.split("%", 1)[0])

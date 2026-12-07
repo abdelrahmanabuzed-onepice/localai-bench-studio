@@ -14,7 +14,13 @@ from .redact import redact_text, sanitize_data
 
 
 def _md_cell(value: Any) -> str:
-    return str(value if value is not None else "").replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+    return (
+        str(value if value is not None else "")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("|", "\\|")
+        .replace("`", "'")
+    )
 
 
 def _safe_fence(text: str) -> str:
@@ -168,8 +174,8 @@ def export_csv(run_data: Dict[str, Any], *, bom: bool = False) -> str:
 
     def _safe_cell(val: Any) -> str:
         s = redact_text(str("" if val is None else val)).replace("\r\n", "\n")
-        stripped = s.lstrip(" \t\r\n")
-        if s and (s[0] in ("\t", "\r", "\n") or (stripped and stripped[0] in ("=", "+", "-", "@"))):
+        stripped = s.lstrip()
+        if s and (s[0] in ("\t", "\r", "\n", "\v", "\f") or (stripped and stripped[0] in ("=", "+", "-", "@"))):
             return "'" + s
         return s
 

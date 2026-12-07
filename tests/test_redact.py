@@ -240,4 +240,41 @@ def test_linux_home_refresh_token_and_onion_localdomain_ssrf():
             validate_endpoint_url(blocked)
 
 
+def test_cli_flag_secrets_12char_tokens_semicolon_paths_multicast_lan_ssrf_and_malformed_url():
+    import pytest
+    from localai_bench.redact import REDACTED_USER, validate_endpoint_url
+
+    raw = (
+        "--api-key cliSecret99 --password qSec88 secret-key=kvSec77 "
+        "AQ.Abcdef123456 SG.Abcdef123456 hf_ab-cd_123456 "
+        r"win=C:\Users\Abdelrahman;cmd=ok nix=/home/abdelrahman;id "
+        "Token bucket ok"
+    )
+    once = redact_text(raw)
+    assert once == redact_text(once)
+    for leaked in ("cliSecret99", "qSec88", "kvSec77", "AQ.Abcdef123456", "SG.Abcdef123456", "hf_ab-cd_123456", "Abdelrahman", "abdelrahman"):
+        assert leaked not in once
+    assert f"--api-key {REDACTED_SECRET}" in once
+    assert f"--password {REDACTED_SECRET}" in once
+    assert rf"C:\Users\{REDACTED_USER};cmd=ok" in once
+    assert f"/home/{REDACTED_USER};id" in once
+    assert "Token bucket ok" in once
+
+    san = sanitize_data({"secret-key": "s1", "private-key": "s2"})
+    assert san["secret-key"] == REDACTED_SECRET
+    assert san["private-key"] == REDACTED_SECRET
+
+    for blocked in (
+        "http://224.0.0.1:11434",
+        "http://[ff02::1]:11434",
+        "http://printer.lan:11434",
+        "http://host.arpa:11434",
+        "http://fake.invalid:11434",
+        "http://[::bad:11434",
+    ):
+        with pytest.raises(ValueError):
+            validate_endpoint_url(blocked)
+
+
+
 

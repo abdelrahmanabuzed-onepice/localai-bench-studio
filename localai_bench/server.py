@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Path as ApiPath, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -153,12 +153,12 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
     def defaults() -> Dict[str, Any]:
         return {
             "prompts": DEFAULT_PROMPTS,
-            "endpoints": store.list_endpoints(),
+            "endpoints": sanitize_data(store.list_endpoints()),
         }
 
     @app.get("/api/endpoints")
     def list_endpoints() -> Dict[str, Any]:
-        return {"endpoints": store.list_endpoints()}
+        return {"endpoints": sanitize_data(store.list_endpoints())}
 
     @app.post("/api/endpoints")
     def add_endpoint(payload: EndpointCreate) -> Dict[str, Any]:
@@ -166,10 +166,10 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
             ep = store.upsert_endpoint(payload.name, payload.provider, payload.base_url)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc)))
-        return {"endpoint": ep}
+        return {"endpoint": sanitize_data(ep)}
 
     @app.delete("/api/endpoints/{endpoint_id}")
-    def remove_endpoint(endpoint_id: int) -> Dict[str, Any]:
+    def remove_endpoint(endpoint_id: int = ApiPath(..., ge=1)) -> Dict[str, Any]:
         deleted = store.delete_endpoint(endpoint_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Endpoint not found")
@@ -248,7 +248,7 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
         return compare_runs(base, cand)
 
     @app.get("/api/runs/{run_id}")
-    def get_run(run_id: int) -> Dict[str, Any]:
+    def get_run(run_id: int = ApiPath(..., ge=1)) -> Dict[str, Any]:
         run_data = store.get_run(run_id)
         if run_data is None:
             raise HTTPException(status_code=404, detail="Benchmark run not found")
@@ -256,7 +256,7 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
         return sanitize_data(run_data)
 
     @app.delete("/api/runs/{run_id}")
-    def delete_run(run_id: int) -> Dict[str, Any]:
+    def delete_run(run_id: int = ApiPath(..., ge=1)) -> Dict[str, Any]:
         deleted = store.delete_run(run_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Benchmark run not found")
@@ -264,7 +264,7 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
 
     @app.get("/api/runs/{run_id}/export")
     def export_run(
-        run_id: int,
+        run_id: int = ApiPath(..., ge=1),
         format: str = Query(default="json", pattern="^(json|markdown|md|csv)$"),
         download: bool = Query(default=False),
         bom: bool = Query(default=False),
