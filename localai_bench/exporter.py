@@ -5,12 +5,13 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Union
 
 from .benchmark import build_comparison_matrix
-from .redact import redact_text, sanitize_data
+from .redact import atomic_write_text, redact_text, sanitize_data
 
 
 def _md_cell(value: Any) -> str:
@@ -29,11 +30,24 @@ def _safe_fence(text: str) -> str:
     return "`" * max(4, max_len + 1)
 
 
+def _scrub_nonfinite(value: Any) -> Any:
+    """Replace non-finite floats (NaN/Infinity) with None so JSON exports stay valid RFC 8259."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _scrub_nonfinite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_nonfinite(item) for item in value]
+    if isinstance(value, tuple):
+        return [_scrub_nonfinite(item) for item in value]
+    return value
+
+
 def _prepare_run_payload(run_data: Dict[str, Any]) -> Dict[str, Any]:
     payload = dict(run_data)
     if "comparison" not in payload:
         payload["comparison"] = build_comparison_matrix(payload.get("results") or [])
-    return sanitize_data(payload)
+    return _scrub_nonfinite(sanitize_data(payload))
 
 
 def export_json(run_data: Dict[str, Any]) -> str:
@@ -173,7 +187,7 @@ def export_csv(run_data: Dict[str, Any], *, bom: bool = False) -> str:
     writer.writeheader()
 
     def _safe_cell(val: Any) -> str:
-        s = redact_text(str("" if val is None else val)).replace("\r\n", "\n")
+        s = redact_text(str("" if val is None else val)).replace("\r\n", "\n").replace("\r", "\n")
         stripped = s.lstrip()
         if s and (s[0] in ("\t", "\r", "\n", "\v", "\f") or (stripped and stripped[0] in ("=", "+", "-", "@"))):
             return "'" + s
@@ -182,7 +196,7 @@ def export_csv(run_data: Dict[str, Any], *, bom: bool = False) -> str:
     for entry in data.get("results") or []:
         writer.writerow(
             {
-                "run_id": data.get("id", ""),
+                "run_id": _safe_cell(data.get("id", "")),
                 "provider": _safe_cell(entry.get("provider")),
                 "model": _safe_cell(entry.get("model")),
                 "endpoint_url": _safe_cell(entry.get("endpoint_url")),
@@ -213,20 +227,29 @@ def compare_runs(baseline_run: Dict[str, Any], candidate_run: Dict[str, Any]) ->
         for r in (cand_prep.get("comparison", {}).get("model_summary") or [])
     }
     deltas: List[Dict[str, Any]] = []
+    def _finite_float(val):
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) else None
+
     for key in sorted(set(base_rows.keys()) | set(cand_rows.keys())):
         b = base_rows.get(key)
         c = cand_rows.get(key)
-        b_tps = float(b.get("avg_tokens_per_sec", 0.0)) if b else None
-        c_tps = float(c.get("avg_tokens_per_sec", 0.0)) if c else None
+        b_tps = _finite_float(b.get("avg_tokens_per_sec") if b else None)
+        c_tps = _finite_float(c.get("avg_tokens_per_sec") if c else None)
         tps_pct = (
             round(((c_tps - b_tps) / b_tps) * 100.0, 2)
             if (b_tps is not None and c_tps is not None and b_tps > 0)
             else None
         )
-        b_ttft = b.get("avg_ttft_ms") if b else None
-        c_ttft = c.get("avg_ttft_ms") if c else None
+        b_ttft = _finite_float(b.get("avg_ttft_ms") if b else None)
+        c_ttft = _finite_float(c.get("avg_ttft_ms") if c else None)
         ttft_delta = (
-            round(float(c_ttft) - float(b_ttft), 2)
+            round(c_ttft - b_ttft, 2)
             if (b_ttft is not None and c_ttft is not None)
             else None
         )
@@ -254,11 +277,13 @@ def compare_runs(baseline_run: Dict[str, Any], candidate_run: Dict[str, Any]) ->
 def export_comparison_markdown(baseline_run: Dict[str, Any], candidate_run: Dict[str, Any]) -> str:
     """Render a redacted Markdown comparison diff between baseline and candidate runs."""
     diff = compare_runs(baseline_run, candidate_run)
+    base_title = _md_cell(baseline_run.get("title") or "Baseline")
+    cand_title = _md_cell(candidate_run.get("title") or "Candidate")
     lines = [
         "# Benchmark Run Comparison",
         "",
-        f"- **Baseline Run ID:** `{diff.get('baseline_id')}`",
-        f"- **Candidate Run ID:** `{diff.get('candidate_id')}`",
+        f"- **Baseline Run:** `{diff.get('baseline_id')}` ({base_title})",
+        f"- **Candidate Run:** `{diff.get('candidate_id')}` ({cand_title})",
         "",
         "| Provider | Model | Baseline Tok/s | Candidate Tok/s | Delta % | TTFT Delta (ms) | Verdict |",
         "| --- | --- | ---: | ---: | ---: | ---: | --- |",
@@ -290,19 +315,18 @@ def write_export(
     run_data: Dict[str, Any],
     output_path: Union[str, Path],
     fmt: str = "markdown",
+    *,
+    bom: bool = False,
 ) -> Path:
-    """Write a redacted Markdown, JSON, or CSV report to disk using UTF-8 encoding."""
-    path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Write a redacted Markdown, JSON, or CSV report to disk atomically with UTF-8 encoding."""
     fmt_norm = fmt.strip().lower()
     if fmt_norm in ("json",):
         content = export_json(run_data)
     elif fmt_norm in ("md", "markdown"):
         content = export_markdown(run_data)
     elif fmt_norm in ("csv",):
-        content = export_csv(run_data)
+        content = export_csv(run_data, bom=bom)
     else:
         raise ValueError(f"Unsupported export format '{fmt}' (expected 'json', 'markdown', or 'csv')")
 
-    path.write_text(content, encoding="utf-8")
-    return path
+    return atomic_write_text(output_path, content, encoding="utf-8")

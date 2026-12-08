@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -11,7 +12,15 @@ from typing import Any, Dict, Iterator, List, Optional, Union
 from urllib.parse import urlsplit
 
 from .config import DEFAULT_DB_PATH, DEFAULT_ENDPOINTS, SQLITE_BUSY_TIMEOUT_MS
-from .redact import redact_text, sanitize_data, sanitize_url, validate_endpoint_url
+from .redact import (
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    redact_text,
+    sanitize_data,
+    sanitize_url,
+    validate_endpoint_url,
+)
 
 
 class BenchmarkStore:
@@ -22,8 +31,27 @@ class BenchmarkStore:
         db_path: Optional[Union[str, Path]] = None,
         seed_defaults: bool = True,
     ) -> None:
-        self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+        if db_path is not None:
+            raw_db = str(db_path)
+            if not raw_db.strip() or has_control_chars(raw_db):
+                raise ValueError("Invalid database path (empty or contains control characters)")
+            candidate = Path(db_path)
+        else:
+            candidate = DEFAULT_DB_PATH
+        if (
+            is_symlink_or_reparse(candidate)
+            or is_symlink_or_reparse(candidate.parent)
+            or has_symlink_or_reparse_ancestor(candidate)
+        ):
+            raise ValueError(f"Unsafe symlink/reparse database path refused: {candidate}")
+        self.db_path = candidate
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if (
+            is_symlink_or_reparse(self.db_path)
+            or is_symlink_or_reparse(self.db_path.parent)
+            or has_symlink_or_reparse_ancestor(self.db_path)
+        ):
+            raise ValueError(f"Unsafe symlink/reparse database path refused: {self.db_path}")
         self._init_schema(seed_defaults=seed_defaults)
 
     @contextmanager
@@ -160,6 +188,8 @@ class BenchmarkStore:
             return dict(row)
 
     def delete_endpoint(self, endpoint_id: int) -> bool:
+        if isinstance(endpoint_id, bool) or not isinstance(endpoint_id, int) or endpoint_id <= 0:
+            return False
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM endpoints WHERE id = ?;", (endpoint_id,))
             return cur.rowcount > 0
@@ -186,6 +216,35 @@ class BenchmarkStore:
             )
             run_id = int(cur.lastrowid)
             for item in results:
+                raw_ttft = item.get("ttft_ms")
+                safe_ttft: Optional[float] = None
+                if raw_ttft is not None and not isinstance(raw_ttft, bool):
+                    try:
+                        cand_ttft = float(raw_ttft)
+                        if math.isfinite(cand_ttft):
+                            safe_ttft = cand_ttft
+                    except (TypeError, ValueError):
+                        safe_ttft = None
+
+                def _num_float(key: str) -> float:
+                    val = item.get(key, 0.0)
+                    if val is None or isinstance(val, bool):
+                        return 0.0
+                    try:
+                        num = float(val)
+                        return num if math.isfinite(num) else 0.0
+                    except (TypeError, ValueError):
+                        return 0.0
+
+                def _num_int(key: str) -> int:
+                    val = item.get(key, 0)
+                    if val is None or isinstance(val, bool):
+                        return 0
+                    try:
+                        return int(val)
+                    except (TypeError, ValueError):
+                        return 0
+
                 conn.execute(
                     """
                     INSERT INTO benchmark_results (
@@ -204,11 +263,11 @@ class BenchmarkStore:
                         redact_text(str(item.get("prompt_label", ""))),
                         redact_text(str(item.get("prompt_text", ""))),
                         redact_text(str(item.get("output_text", ""))),
-                        item.get("ttft_ms"),
-                        float(item.get("total_ms", 0.0)),
-                        int(item.get("tokens_out", 0)),
-                        float(item.get("tokens_per_sec", 0.0)),
-                        float(item.get("chars_per_sec", 0.0)),
+                        safe_ttft,
+                        _num_float("total_ms"),
+                        _num_int("tokens_out"),
+                        _num_float("tokens_per_sec"),
+                        _num_float("chars_per_sec"),
                         str(item.get("token_source", "estimated")),
                         str(item.get("status", "ok")),
                         redact_text(str(item["error"])) if item.get("error") else None,
@@ -217,6 +276,8 @@ class BenchmarkStore:
         return run_id
 
     def list_runs(self, limit: int = 25) -> List[Dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer")
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -241,6 +302,8 @@ class BenchmarkStore:
             return out
 
     def get_run(self, run_id: int) -> Optional[Dict[str, Any]]:
+        if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+            return None
         with self._connect() as conn:
             run_row = conn.execute(
                 "SELECT id, created_at, title, system_json, config_json FROM benchmark_runs WHERE id = ?;",
@@ -270,6 +333,8 @@ class BenchmarkStore:
         }
 
     def delete_run(self, run_id: int) -> bool:
+        if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+            return False
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM benchmark_runs WHERE id = ?;", (int(run_id),))
             return cur.rowcount > 0

@@ -185,3 +185,33 @@ def test_p95_percentile_stats_recommendation_and_comparison_markdown():
     assert "qwen2.5:7b" in diff_md
     assert "FASTER" in diff_md
 
+
+def test_cycle278_compare_runs_handles_none_and_nonfinite_tps_safely():
+    base_run = {
+        "id": 10,
+        "results": [],
+        "comparison": {
+            "prompts": [],
+            "model_summary": [
+                {"provider": "ollama", "model": "nan-model", "avg_tokens_per_sec": float("nan"), "avg_ttft_ms": None}
+            ],
+        },
+    }
+    cand_run = {
+        "id": 11,
+        "results": [],
+        "comparison": {
+            "prompts": [],
+            "model_summary": [
+                {"provider": "ollama", "model": "nan-model", "avg_tokens_per_sec": None, "avg_ttft_ms": None}
+            ],
+        },
+    }
+    diff = compare_runs(base_run, cand_run)
+    assert diff["models"][0]["baseline_tps"] is None
+    assert diff["models"][0]["candidate_tps"] is None
+    assert diff["models"][0]["tps_delta_pct"] is None
+    md = export_comparison_markdown(base_run, cand_run)
+    assert "N/A" in md
+
+

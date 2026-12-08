@@ -567,4 +567,255 @@ def test_path_id_bounds_endpoint_redaction_backtick_md_and_nbsp_csv_guards(tmp_p
     assert "'\x0b=CMD()" in csv_out
 
 
+def test_bom_arabic_prompt_file_cli_validation_list_runs_redaction_and_nonfinite_json(tmp_path: Path, mock_ollama_url):
+    bom_prompt = tmp_path / "arabic_prompt.txt"
+    bom_prompt.write_bytes(b"\xef\xbb\xbf" + "اشرح فائدة الذكاء الاصطناعي المحلي باختصار".encode("utf-8"))
+    db_file = tmp_path / "cli_cycle252.sqlite"
+    out_json = tmp_path / "cli_report.json"
+
+    assert cli.main(["bench", "--model", "qwen2.5:7b", "--prompt", "hi", "--timeout", "nan"]) == 2
+    assert cli.main(["bench", "--model", "qwen2.5:7b", "--prompt", "hi", "--temperature", "inf"]) == 2
+    assert cli.main(["bench", "--model", "   ", "--prompt", "hi"]) == 2
+
+    rc = cli.main([
+        "bench",
+        "--provider",
+        "ollama",
+        "--url",
+        mock_ollama_url,
+        "--model",
+        "llama3.2:latest",
+        "--prompt-file",
+        str(bom_prompt),
+        "--db",
+        str(db_file),
+        "--export-json",
+        str(out_json),
+    ])
+    assert rc == 0
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    prompt_text = report["results"][0]["prompt_text"]
+    assert not prompt_text.startswith("\ufeff")
+    assert "اشرح فائدة الذكاء الاصطناعي" in prompt_text
+
+    from localai_bench.exporter import export_json
+    nan_safe = json.loads(export_json({"title": "nan check", "results": [{"provider": "ollama", "model": "m", "total_ms": float("nan"), "status": "ok"}]}))
+    assert nan_safe["results"][0]["total_ms"] is None
+
+    app = create_app(db_path=db_file)
+    client = TestClient(app)
+    runs_resp = client.get("/api/runs")
+    assert runs_resp.status_code == 200
+    assert runs_resp.json()["runs"][0]["id"] == report["id"]
+
+
+def test_cycle325_query_at_redacted_url_idempotency_symlink_atomic_io_openai_metrics_and_cli_guards(
+    tmp_path: Path, monkeypatch
+):
+    import os
+    from types import SimpleNamespace
+    import pytest
+    from localai_bench import benchmark, clients, exporter, redact, server, storage
+
+    # 1. URL query-@ preservation + userinfo redaction + [REDACTED-IP] sanitize_url idempotency
+    q_url = "https://example.com?email=ops@corp.org&token=tok_secret_99"
+    scrubbed_q = redact.redact_text(q_url)
+    assert "email=ops@corp.org" in scrubbed_q
+    assert "tok_secret_99" not in scrubbed_q
+    assert "https://[REDACTED-USER]:[REDACTED-SECRET]@example.com" == redact.redact_text(
+        "https://admin:s3cr3t@example.com"
+    )
+    redacted_ep = redact.sanitize_url("http://user:pw@203.0.113.20:11434/api?k=v")
+    assert redacted_ep == "http://[REDACTED-IP]:11434/api"
+    assert redact.sanitize_url(f"{redacted_ep}?token=abc") == redacted_ep
+    with pytest.raises(ValueError, match="must be a string"):
+        redact.validate_endpoint_url(123)  # type: ignore[arg-type]
+
+    # 2. clients & benchmark numeric/control-char hardening
+    with pytest.raises(ValueError, match="control characters"):
+        clients.unload_ollama_model("http://127.0.0.1:11434", "llama\r\n3")
+    assert clients._extract_openai_metrics(
+        {"usage": {"completion_tokens": True}, "timings": {"predicted_n": True, "predicted_per_second": float("nan")}},
+        None,
+        None,
+    ) == (None, None)
+
+    mat = benchmark.build_comparison_matrix(
+        [
+            {
+                "provider": "ollama",
+                "endpoint_url": "http://127.0.0.1:11434",
+                "model": "m",
+                "prompt_id": "p1",
+                "status": "ok",
+                "chars_per_sec": float("nan"),
+                "total_ms": 10.0,
+            }
+        ]
+    )
+    assert mat["model_summary"][0]["avg_chars_per_sec"] == 0.0
+    for kw in ({"max_tokens": True}, {"timeout": True}, {"max_ram_pct": True}):
+        with pytest.raises(ValueError):
+            benchmark.run_benchmark(
+                targets=[{"provider": "ollama", "base_url": "http://127.0.0.1:11434", "model": "m"}],
+                prompts=[{"id": "p1", "label": "P", "text": "hi"}],
+                **kw,  # type: ignore[arg-type]
+            )
+
+    # 3. BenchmarkStore, exporter atomic I/O, server guards, and CLI exit code 2
+    db_file = tmp_path / "c325.sqlite"
+    store = storage.BenchmarkStore(db_path=db_file, seed_defaults=False)
+    rid = store.save_run(
+        "c325",
+        {},
+        {},
+        [
+            {
+                "provider": "ollama",
+                "endpoint_url": "http://127.0.0.1:11434",
+                "model": "m",
+                "prompt_id": "p1",
+                "prompt_label": "P",
+                "prompt_text": "hi",
+                "output_text": "ok",
+                "ttft_ms": float("nan"),
+                "total_ms": None,
+                "tokens_out": True,
+                "tokens_per_sec": float("inf"),
+                "chars_per_sec": None,
+                "status": "ok",
+            }
+        ],
+    )
+    fetched = store.get_run(rid)
+    assert fetched is not None and fetched["results"][0]["ttft_ms"] is None
+    assert store.get_run(True) is None  # type: ignore[arg-type]
+    assert store.delete_run(0) is False
+    assert store.delete_endpoint(False) is False  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="limit"):
+        store.list_runs(limit=True)  # type: ignore[arg-type]
+
+    out_md = tmp_path / "atomic_out" / "rep.md"
+    written = exporter.write_export(fetched, out_md, fmt="markdown")
+    assert written.is_file() and not list(out_md.parent.glob(".lb_*.tmp"))
+
+    with pytest.raises(ValueError, match="control characters"):
+        storage.BenchmarkStore(db_path="bad\x00.sqlite")
+    with pytest.raises(ValueError, match="control characters"):
+        exporter.write_export(fetched, "bad\x01.md", fmt="md")
+
+    real_islink = os.path.islink
+    sym_db = tmp_path / "sym.sqlite"
+    sym_out = tmp_path / "sym.md"
+    monkeypatch.setattr("os.path.islink", lambda p: Path(p) in (sym_db, sym_out) or real_islink(p))
+    with pytest.raises(ValueError, match="symlink/reparse"):
+        storage.BenchmarkStore(db_path=sym_db)
+    with pytest.raises(ValueError, match="symlink/reparse"):
+        exporter.write_export(fetched, sym_out, fmt="md")
+    assert cli.main(["history", "--db", str(sym_db)]) == 2
+    monkeypatch.undo()
+
+    real_lstat = os.lstat
+    rep_db = tmp_path / "rep.sqlite"
+    monkeypatch.setattr(
+        "os.lstat",
+        lambda p: SimpleNamespace(st_mode=0, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+        if Path(p) == rep_db
+        else real_lstat(p),
+    )
+    with pytest.raises(ValueError, match="symlink/reparse"):
+        storage.BenchmarkStore(db_path=rep_db)
+    monkeypatch.undo()
+
+    with pytest.raises(ValueError, match="port"):
+        server._ensure_port_available("127.0.0.1", True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="host"):
+        server._ensure_port_available("127.0.0.1\n", 8080)
+
+    app = create_app(db_path=db_file)
+    client = TestClient(app)
+    monkeypatch.setattr(server, "is_symlink_or_reparse", lambda p: Path(p).name == "index.html")
+    assert client.get("/").status_code == 500
+    monkeypatch.undo()
+
+    big_prompt = tmp_path / "big.txt"
+    big_prompt.write_text("hi", encoding="utf-8")
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda self, _orig=Path.stat: SimpleNamespace(st_mode=0o100644, st_size=3 * 1024 * 1024)
+        if self == big_prompt
+        else _orig(self),
+    )
+    assert cli.main(["bench", "--model", "m", "--prompt-file", str(big_prompt)]) == 2
+    monkeypatch.undo()
+
+    assert cli.main(["history", "--limit", "0"]) == 2
+    assert cli.main(["export", "--run-id", "0"]) == 2
+    assert cli.main(["compare", "--baseline", "0", "--candidate", "1"]) == 2
+    assert cli.main(["serve", "--port", "99999", "--db", str(db_file)]) == 2
+
+
+def test_cycle_515_windows_port_collision_ipv6_normalize_and_bom_csv_cli(tmp_path: Path, monkeypatch) -> None:
+    import socket
+    import pytest
+    import localai_bench.server as srv_mod
+    from localai_bench.storage import BenchmarkStore
+
+    # 1. Bound socket must be detected as unavailable even on Windows (SO_EXCLUSIVEADDRUSE)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    used_port = listener.getsockname()[1]
+    try:
+        with pytest.raises(RuntimeError, match="Cannot bind"):
+            srv_mod._ensure_port_available("127.0.0.1", used_port)
+    finally:
+        listener.close()
+
+    # 2. run_server strips brackets from [::1] before uvicorn.run
+    captured: dict[str, object] = {}
+    with monkeypatch.context() as mp:
+        mp.setattr(srv_mod, "_ensure_port_available", lambda _h, _p: None)
+        mp.setattr(srv_mod.uvicorn, "run", lambda _app, **kw: captured.update(kw))
+        srv_mod.run_server(host="[::1]", port=8765, db_path=tmp_path / "v6.sqlite")
+    assert captured["host"] == "::1"
+    assert captured["port"] == 8765
+
+    # 3. CLI export --format csv --bom writes UTF-8 BOM + redacted Arabic CSV
+    db_path = tmp_path / "bom.sqlite"
+    store = BenchmarkStore(db_path=db_path, seed_defaults=False)
+    rid = store.save_run(
+        "Arabic BOM Benchmark",
+        {"os": "Windows"},
+        {},
+        [
+            {
+                "provider": "ollama",
+                "endpoint_url": "http://127.0.0.1:11434",
+                "model": "qwen2.5:7b",
+                "prompt_id": "p1",
+                "prompt_label": "اختبار عربي",
+                "prompt_text": "تلخيص من 203.0.113.5",
+                "output_text": "تم الاختبار بنجاح",
+                "ttft_ms": 15.0,
+                "total_ms": 50.0,
+                "tokens_out": 8,
+                "tokens_per_sec": 160.0,
+                "chars_per_sec": 320.0,
+                "token_source": "reported",
+                "status": "ok",
+                "error": None,
+            }
+        ],
+    )
+    csv_out = tmp_path / "arabic_bom.csv"
+    rc = cli.main(["export", "--run-id", str(rid), "--format", "csv", "--bom", "--output", str(csv_out), "--db", str(db_path)])
+    assert rc == 0
+    raw_bytes = csv_out.read_bytes()
+    assert raw_bytes.startswith(b"\xef\xbb\xbf")
+    text = raw_bytes.decode("utf-8-sig")
+    assert "اختبار عربي" in text
+    assert "203.0.113.5" not in text
+
 

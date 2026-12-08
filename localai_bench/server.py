@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import os
 import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Path as ApiPath, Query, Request
@@ -31,8 +34,16 @@ from .config import (
     TEMPLATES_DIR,
     WARN_RAM_USAGE_PCT,
 )
-from .exporter import compare_runs, export_csv, export_json, export_markdown
-from .redact import install_redact_logging, redact_text, sanitize_data
+from .exporter import compare_runs, export_comparison_markdown, export_csv, export_json, export_markdown
+from .redact import (
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    install_redact_logging,
+    is_symlink_or_reparse,
+    read_safe_text_file,
+    redact_text,
+    sanitize_data,
+)
 from .storage import BenchmarkStore
 from .system_info import get_system_snapshot
 
@@ -85,11 +96,40 @@ class BenchmarkRequest(BaseModel):
     timeout: float = Field(default=DEFAULT_BENCH_TIMEOUT_SECONDS, ge=1.0, le=300.0)
 
 
-def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
+def _is_loopback_host(host: str) -> bool:
+    clean = host.strip().strip("[]").split("%", 1)[0].lower().rstrip(".")
+    if clean == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_trusted_loopback_host_header(raw_host: str) -> bool:
+    if not raw_host or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw_host):
+        return False
+    try:
+        parsed = urlsplit(f"http://{raw_host}")
+    except ValueError:
+        return False
+    if parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+        return False
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        return False
+    return _is_loopback_host(hostname)
+
+
+def create_app(
+    db_path: Optional[Union[str, Path]] = None,
+    bind_host: str = DEFAULT_HOST,
+) -> FastAPI:
     """Create a configured FastAPI instance backed by SQLite."""
     install_redact_logging()
 
     store = BenchmarkStore(db_path=db_path, seed_defaults=True)
+    loopback_only = _is_loopback_host(bind_host)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -101,6 +141,10 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
 
     @app.middleware("http")
     async def _security_headers(request: Request, call_next: Any) -> Response:
+        if loopback_only and not (request.client and request.client.host == "testclient"):
+            host_vals = request.headers.getlist("host")
+            if len(host_vals) > 1 or (host_vals and not _is_trusted_loopback_host_header(host_vals[0].strip())):
+                return PlainTextResponse("Untrusted Host header", status_code=403)
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -119,15 +163,26 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
-    if STATIC_DIR.exists():
+    if (
+        STATIC_DIR.exists()
+        and not is_symlink_or_reparse(STATIC_DIR)
+        and not has_symlink_or_reparse_ancestor(STATIC_DIR)
+    ):
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
         html_path = TEMPLATES_DIR / "index.html"
+        if is_symlink_or_reparse(html_path) or has_symlink_or_reparse_ancestor(html_path):
+            raise HTTPException(status_code=500, detail="Unsafe HUD template path")
         if not html_path.exists():
             raise HTTPException(status_code=500, detail="HUD template missing")
-        content = html_path.read_text(encoding="utf-8")
+        try:
+            content = read_safe_text_file(
+                html_path, max_bytes=2 * 1024 * 1024, encoding="utf-8", label="HUD template"
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=500, detail=redact_text(str(exc)))
         return HTMLResponse(content=content)
 
     @app.get("/api/health")
@@ -234,17 +289,31 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
 
     @app.get("/api/runs")
     def list_runs(limit: int = Query(default=25, ge=1, le=200)) -> Dict[str, Any]:
-        return {"runs": store.list_runs(limit=limit)}
+        return {"runs": sanitize_data(store.list_runs(limit=limit))}
 
     @app.get("/api/runs/compare")
     def compare_benchmark_runs(
         baseline_id: int = Query(..., ge=1),
         candidate_id: int = Query(..., ge=1),
-    ) -> Dict[str, Any]:
+        format: str = Query(default="json", pattern="^(json|markdown|md)$"),
+        download: bool = Query(default=False),
+    ) -> Any:
         base = store.get_run(baseline_id)
         cand = store.get_run(candidate_id)
         if base is None or cand is None:
             raise HTTPException(status_code=404, detail="Baseline or candidate benchmark run not found")
+        if format.lower() in ("markdown", "md"):
+            body = export_comparison_markdown(base, cand)
+            headers: Dict[str, str] = {}
+            if download:
+                headers["Content-Disposition"] = (
+                    f'attachment; filename="localai-bench-compare-{baseline_id}-vs-{candidate_id}.md"'
+                )
+            return PlainTextResponse(
+                content=body,
+                media_type="text/markdown; charset=utf-8",
+                headers=headers,
+            )
         return compare_runs(base, cand)
 
     @app.get("/api/runs/{run_id}")
@@ -296,13 +365,44 @@ def create_app(db_path: Optional[Union[str, Path]] = None) -> FastAPI:
     return app
 
 
+def _normalize_bind_host(host: str) -> str:
+    if not isinstance(host, str) or not host.strip() or has_control_chars(host):
+        raise ValueError("Server host must be a valid string without control characters")
+    bind_host = host.strip().strip("[]").split("%", 1)[0]
+    if not bind_host:
+        raise ValueError("Server host must be a valid string without control characters")
+    return bind_host
+
+
 def _ensure_port_available(host: str, port: int) -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    bind_host = _normalize_bind_host(host)
+    if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
+        raise ValueError(f"Server port must be between 0 and 65535, got {port!r}")
+
+    family = socket.AF_INET
+    bind_target = bind_host
+    try:
+        ip_obj = ipaddress.ip_address(bind_host)
+        family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
+    except ValueError:
         try:
-            sock.bind((host, port))
+            infos = socket.getaddrinfo(bind_host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            if infos:
+                family = infos[0][0]
+                if infos[0][4] and infos[0][4][0]:
+                    bind_target = str(infos[0][4][0])
+        except OSError:
+            pass
+
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        elif os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((bind_target, port))
         except OSError as exc:
-            raise RuntimeError(f"Cannot bind {host}:{port} ({exc})") from exc
+            raise RuntimeError(redact_text(f"Cannot bind {bind_host}:{port} ({exc})")) from exc
 
 
 def run_server(
@@ -312,6 +412,7 @@ def run_server(
 ) -> None:
     """Start the uvicorn server bound by default to 127.0.0.1."""
     install_redact_logging()
-    _ensure_port_available(host, port)
-    app = create_app(db_path=db_path)
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    bind_host = _normalize_bind_host(host)
+    _ensure_port_available(bind_host, port)
+    app = create_app(db_path=db_path, bind_host=bind_host)
+    uvicorn.run(app, host=bind_host, port=port, log_level="info")

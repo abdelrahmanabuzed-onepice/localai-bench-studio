@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -38,24 +39,39 @@ def check_memory_headroom(
     snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Evaluate host RAM pressure before starting inference workloads."""
+    if isinstance(max_ram_pct, bool) or isinstance(warn_ram_pct, bool):
+        raise ValueError("Memory headroom thresholds must be finite numeric percentages")
+    max_pct = float(max_ram_pct)
+    warn_pct = float(warn_ram_pct)
+    if not (math.isfinite(max_pct) and math.isfinite(warn_pct)):
+        raise ValueError("Memory headroom thresholds must be finite numeric percentages")
+
     snap = snapshot if snapshot is not None else get_system_snapshot()
     ram_pct = snap.get("ram_percent")
     avail_gb = snap.get("ram_available_gb")
-    if ram_pct is None:
+    pct_val: Optional[float] = None
+    if ram_pct is not None and not isinstance(ram_pct, bool):
+        try:
+            cand = float(ram_pct)
+            if math.isfinite(cand):
+                pct_val = cand
+        except (TypeError, ValueError):
+            pct_val = None
+
+    if pct_val is None:
         return {
             "ok": True,
             "level": "unknown",
             "ram_percent": None,
             "ram_available_gb": None,
-            "warn_ram_pct": float(warn_ram_pct),
-            "threshold_pct": float(max_ram_pct),
+            "warn_ram_pct": warn_pct,
+            "threshold_pct": max_pct,
         }
 
-    pct_val = float(ram_pct)
-    if pct_val >= float(max_ram_pct):
+    if pct_val >= max_pct:
         level = "critical"
         ok = False
-    elif pct_val >= float(warn_ram_pct):
+    elif pct_val >= warn_pct:
         level = "warn"
         ok = True
     else:
@@ -66,16 +82,23 @@ def check_memory_headroom(
         "level": level,
         "ram_percent": round(pct_val, 1),
         "ram_available_gb": avail_gb,
-        "warn_ram_pct": float(warn_ram_pct),
-        "threshold_pct": float(max_ram_pct),
+        "warn_ram_pct": warn_pct,
+        "threshold_pct": max_pct,
     }
 
 
 def _percentile(values: List[float], pct: float) -> Optional[float]:
     """Compute linear-interpolated percentile from a numeric sequence."""
-    if not values:
+    finite_vals: List[float] = []
+    for v in values:
+        if isinstance(v, bool):
+            continue
+        fv = float(v)
+        if math.isfinite(fv):
+            finite_vals.append(fv)
+    if not finite_vals:
         return None
-    ordered = sorted(float(v) for v in values)
+    ordered = sorted(finite_vals)
     if len(ordered) == 1:
         return round(ordered[0], 2)
     rank = (pct / 100.0) * (len(ordered) - 1)
@@ -108,22 +131,32 @@ def build_comparison_matrix(results: List[Dict[str, Any]]) -> Dict[str, Any]:
         model_key = f"{res.get('provider', '')}::{res.get('model', '')}::{res.get('endpoint_url', '')}"
         by_model[model_key].append(res)
 
+    def _finite_metric(val):
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if (num == num and abs(num) != float("inf")) else None
+
     prompts_matrix: List[Dict[str, Any]] = []
     for pdata in by_prompt.values():
         ok_entries = [e for e in pdata["entries"] if e.get("status") == "ok"]
         if ok_entries:
-            best_tps = max(ok_entries, key=lambda e: float(e.get("tokens_per_sec") or 0.0))
+            best_tps = max(ok_entries, key=lambda e: _finite_metric(e.get("tokens_per_sec")) or 0.0)
             pdata["fastest_tps_model"] = best_tps.get("model")
             pdata["fastest_tps_key"] = (
                 f"{best_tps.get('provider', '')}::{best_tps.get('model', '')}::{best_tps.get('endpoint_url', '')}"
             )
 
-            ttft_entries = [e for e in ok_entries if e.get("ttft_ms") is not None]
+            ttft_entries = [e for e in ok_entries if _finite_metric(e.get("ttft_ms")) is not None]
             if ttft_entries:
-                best_ttft = min(ttft_entries, key=lambda e: float(e["ttft_ms"]))
+                best_ttft = min(ttft_entries, key=lambda e: _finite_metric(e["ttft_ms"]) or 0.0)
                 pdata["lowest_ttft_model"] = best_ttft.get("model")
 
-            best_total = min(ok_entries, key=lambda e: float(e.get("total_ms") or 0.0))
+            total_valid = [e for e in ok_entries if _finite_metric(e.get("total_ms")) is not None]
+            best_total = min(total_valid or ok_entries, key=lambda e: _finite_metric(e.get("total_ms")) or 0.0)
             pdata["lowest_total_ms_model"] = best_total.get("model")
         prompts_matrix.append(pdata)
 
@@ -131,9 +164,20 @@ def build_comparison_matrix(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     for items in by_model.values():
         first = items[0]
         ok_items = [i for i in items if i.get("status") == "ok"]
-        ttft_vals = [float(i["ttft_ms"]) for i in ok_items if i.get("ttft_ms") is not None]
-        total_vals = [float(i["total_ms"]) for i in ok_items if i.get("total_ms") is not None]
-        tps_vals = [float(i.get("tokens_per_sec") or 0.0) for i in ok_items]
+        ttft_vals = [v for i in ok_items for v in (_finite_metric(i.get("ttft_ms")),) if v is not None]
+        total_vals = [v for i in ok_items for v in (_finite_metric(i.get("total_ms")),) if v is not None]
+        tps_vals = [
+            0.0 if i.get("tokens_per_sec") is None else v
+            for i in ok_items
+            for v in (_finite_metric(i.get("tokens_per_sec")),)
+            if i.get("tokens_per_sec") is None or v is not None
+        ]
+        p_tps_vals = [
+            v
+            for i in ok_items
+            for v in (_finite_metric(i.get("prompt_tps")),)
+            if v is not None
+        ]
         model_summary.append(
             {
                 "provider": first.get("provider"),
@@ -151,7 +195,9 @@ def build_comparison_matrix(results: List[Dict[str, Any]]) -> Dict[str, Any]:
                     if total_vals
                     else None
                 ),
+                "p50_total_ms": _percentile(total_vals, 50.0),
                 "p95_total_ms": _percentile(total_vals, 95.0),
+                "avg_prompt_tps": round(sum(p_tps_vals) / len(p_tps_vals), 2) if p_tps_vals else None,
                 "avg_tokens_per_sec": (
                     round(sum(tps_vals) / len(tps_vals), 2)
                     if tps_vals
@@ -160,7 +206,10 @@ def build_comparison_matrix(results: List[Dict[str, Any]]) -> Dict[str, Any]:
                 "min_tokens_per_sec": round(min(tps_vals), 2) if tps_vals else 0.0,
                 "max_tokens_per_sec": round(max(tps_vals), 2) if tps_vals else 0.0,
                 "avg_chars_per_sec": (
-                    round(sum(float(i.get("chars_per_sec") or 0.0) for i in ok_items) / len(ok_items), 2)
+                    round(
+                        sum(_finite_metric(i.get("chars_per_sec")) or 0.0 for i in ok_items) / len(ok_items),
+                        2,
+                    )
                     if ok_items
                     else 0.0
                 ),
@@ -209,6 +258,14 @@ def run_benchmark(
         raise ValueError("At least one model target is required")
     if not prompts:
         raise ValueError("At least one prompt is required")
+    if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not math.isfinite(float(temperature)) or float(temperature) < 0 or float(temperature) > 2.0:
+        raise ValueError("temperature must be a finite number between 0 and 2.0")
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+        raise ValueError("max_tokens must be a positive integer")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(float(timeout)) or float(timeout) <= 0:
+        raise ValueError("timeout must be a finite positive number")
+    if max_ram_pct is not None and (isinstance(max_ram_pct, bool) or not isinstance(max_ram_pct, (int, float)) or not math.isfinite(float(max_ram_pct))):
+        raise ValueError("max_ram_pct must be a finite numeric percentage")
 
     acquired = _BENCH_SEMAPHORE.acquire(timeout=min(5.0, max(0.1, float(timeout))))
     if not acquired:

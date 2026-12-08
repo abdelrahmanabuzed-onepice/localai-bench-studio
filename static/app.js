@@ -35,6 +35,7 @@
     matrixSection: document.getElementById("matrix-section"),
     btnExportMd: document.getElementById("btn-export-md"),
     btnExportJson: document.getElementById("btn-export-json"),
+    btnExportCsv: document.getElementById("btn-export-csv"),
     historyList: document.getElementById("history-list"),
     btnRefreshHistory: document.getElementById("btn-refresh-history"),
   };
@@ -230,6 +231,7 @@
     const hasRunId = run && run.id !== null && run.id !== undefined;
     els.btnExportMd.disabled = !hasRunId;
     els.btnExportJson.disabled = !hasRunId;
+    els.btnExportCsv.disabled = !hasRunId;
 
     const comparison = (run && run.comparison) || { model_summary: [], prompts: [] };
     const summary = comparison.model_summary || [];
@@ -442,6 +444,7 @@
             state.currentRun = null;
             els.btnExportMd.disabled = true;
             els.btnExportJson.disabled = true;
+            els.btnExportCsv.disabled = true;
             els.summarySection.innerHTML = '<p class="muted">Run deleted. Select another run or execute a new benchmark.</p>';
             els.matrixSection.innerHTML = "";
           }
@@ -551,6 +554,12 @@
   els.btnExportJson.addEventListener("click", () => {
     if (state.currentRun && state.currentRun.id != null) {
       window.location.href = `/api/runs/${state.currentRun.id}/export?format=json&download=true`;
+    }
+  });
+
+  els.btnExportCsv.addEventListener("click", () => {
+    if (state.currentRun && state.currentRun.id != null) {
+      window.location.href = `/api/runs/${state.currentRun.id}/export?format=csv&download=true&bom=true`;
     }
   });
 

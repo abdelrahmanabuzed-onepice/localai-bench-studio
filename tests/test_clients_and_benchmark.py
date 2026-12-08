@@ -194,3 +194,145 @@ def test_stream_output_truncation_and_memory_guard(mock_ollama_url):
             prompts=[{"id": "p1", "label": "P", "text": "Guard test"}],
             max_ram_pct=1.0,
         )
+
+
+def test_cycle278_nonfinite_timeout_headroom_and_percentile_guards():
+    import pytest
+
+    from localai_bench.benchmark import _percentile, check_memory_headroom
+    from localai_bench.clients import _build_client_timeout
+
+    for bad_timeout in (float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError):
+            _build_client_timeout(bad_timeout)  # type: ignore[arg-type]
+
+    for bad_pct in (float("nan"), float("inf"), False):
+        with pytest.raises(ValueError):
+            check_memory_headroom(max_ram_pct=bad_pct, snapshot={"ram_percent": 50.0})  # type: ignore[arg-type]
+
+    unknown_nan = check_memory_headroom(snapshot={"ram_percent": float("nan"), "ram_available_gb": 1.0})
+    assert unknown_nan["level"] == "unknown"
+    assert unknown_nan["ram_percent"] is None
+
+    assert _percentile([float("nan"), 10.0, float("inf"), 30.0], 50.0) == 20.0
+    assert _percentile([float("nan"), float("inf")], 95.0) is None
+
+
+def test_cycle_498_reasoning_ttft_prefill_sse_keepalive_p50_total_and_compare_titles() -> None:
+    import json
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from localai_bench.benchmark import build_comparison_matrix
+    from localai_bench.exporter import export_comparison_markdown
+
+    class _ReasoningHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 0:
+                self.rfile.read(length)
+            if self.path == "/api/generate":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.end_headers()
+                lines = [
+                    json.dumps({"thinking": "Analyzing Arabic prompt", "done": False}),
+                ]
+                self.wfile.write((lines[0] + "\n").encode("utf-8"))
+                self.wfile.flush()
+                time.sleep(0.06)
+                second = json.dumps({
+                    "response": "Final Answer",
+                    "done": True,
+                    "prompt_eval_count": 32,
+                    "prompt_eval_duration": 16_000_000,
+                    "eval_count": 10,
+                    "eval_duration": 100_000_000,
+                })
+                self.wfile.write((second + "\n").encode("utf-8"))
+                self.wfile.flush()
+                return
+
+            if self.path == "/v1/chat/completions":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                events = [
+                    ": keepalive ping",
+                    "data: :comment",
+                    "data: {not-valid-json",
+                    "data: " + json.dumps({"choices": [{"delta": {"reasoning_content": "Step 1"}}]}),
+                ]
+                for ev in events:
+                    self.wfile.write((ev + "\n\n").encode("utf-8"))
+                self.wfile.flush()
+                time.sleep(0.06)
+                tail = "data: " + json.dumps({
+                    "choices": [{"delta": {"content": "Answer OK"}}],
+                    "timings": {"prompt_n": 16, "prompt_per_second": 480.5, "predicted_n": 8, "predicted_per_second": 80.0},
+                })
+                self.wfile.write((tail + "\n\ndata: [DONE]\n\n").encode("utf-8"))
+                self.wfile.flush()
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _ReasoningHandler)
+    port = srv.server_port
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        ol = generate_prompt("ollama", base_url, "deepseek-r1:8b", "مرحبا")
+        assert ol["status"] == "ok"
+        assert ol["output_text"] == "Final Answer"
+        assert ol["reasoning_chars"] == len("Analyzing Arabic prompt")
+        assert ol["prompt_tokens"] == 32
+        assert ol["prompt_tps"] == 2000.0
+        # First token (thinking) fired BEFORE the 60ms delay before response
+        assert ol["ttft_ms"] < ol["total_ms"]
+
+        oa = generate_prompt("openai", base_url, "qwen3:8b", "Hello")
+        assert oa["status"] == "ok"
+        assert oa["output_text"] == "Answer OK"
+        assert oa["reasoning_chars"] == len("Step 1")
+        assert oa["prompt_tokens"] == 16
+        assert oa["prompt_tps"] == 480.5
+        assert oa["ttft_ms"] < oa["total_ms"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    matrix = build_comparison_matrix([
+        {"provider": "ollama", "model": "qwen3:8b", "endpoint_url": "http://127.0.0.1:11434", "prompt_id": "p1", "status": "ok", "ttft_ms": 15.0, "total_ms": 100.0, "tokens_per_sec": 80.0, "prompt_tps": 1000.0},
+        {"provider": "ollama", "model": "qwen3:8b", "endpoint_url": "http://127.0.0.1:11434", "prompt_id": "p2", "status": "ok", "ttft_ms": 25.0, "total_ms": 300.0, "tokens_per_sec": 90.0, "prompt_tps": 1200.0},
+    ])
+    summary = matrix["model_summary"][0]
+    assert summary["p50_total_ms"] == 200.0
+    assert summary["avg_prompt_tps"] == 1100.0
+
+    diff_md = export_comparison_markdown(
+        {"id": 1, "title": "Base 8.8.8.8 Run", "results": [{"provider": "ollama", "model": "qwen3", "status": "ok", "ttft_ms": 20.0, "total_ms": 100.0, "tokens_out": 10, "tokens_per_sec": 50.0, "chars_per_sec": 150.0}]},
+        {"id": 2, "title": "Vulkan iGPU Run", "results": [{"provider": "ollama", "model": "qwen3", "status": "ok", "ttft_ms": 10.0, "total_ms": 70.0, "tokens_out": 10, "tokens_per_sec": 80.0, "chars_per_sec": 240.0}]},
+    )
+    assert "8.8.8.8" not in diff_md
+    assert "Vulkan iGPU Run" in diff_md
+    assert REDACTED_IP in diff_md
+
+
+def test_cycle_515_arabic_presentation_tokens_and_openai_reasoning_alias() -> None:
+    from localai_bench.clients import _extract_openai_reasoning, estimate_tokens
+
+    # Arabic Presentation Forms-A/B should follow denser 2 chars/token heuristic (not 4)
+    arabic_pres = "\ufef5\ufe8d\ufe91\ufe97" * 10  # 40 chars
+    assert estimate_tokens(arabic_pres) == 20
+
+    # Modern OpenAI/Ollama compat 'reasoning' alias extracted in stream & non-stream payloads
+    assert _extract_openai_reasoning({"choices": [{"delta": {"reasoning": "Trace step 1"}}]}) == "Trace step 1"
+    assert _extract_openai_reasoning({"choices": [{"message": {"reasoning": "Trace complete"}}]}) == "Trace complete"
+

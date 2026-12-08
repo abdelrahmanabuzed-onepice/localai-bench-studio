@@ -289,9 +289,10 @@ def test_ui_end_to_end_headless_chromium(tmp_path: Path) -> None:
                 )
                 assert "Fastest: llama3.2:latest" in page.locator(".matrix-prompt-block .badge-gold").inner_text()
 
-                # 7. Test Markdown & JSON downloads via UI buttons on reloaded run
+                # 7. Test Markdown, JSON & CSV (with UTF-8 BOM) downloads via UI buttons on reloaded run
                 assert not page.locator("#btn-export-md").is_disabled()
                 assert not page.locator("#btn-export-json").is_disabled()
+                assert not page.locator("#btn-export-csv").is_disabled()
 
                 with page.expect_download() as md_dl_info:
                     page.click("#btn-export-md")
@@ -316,6 +317,21 @@ def test_ui_end_to_end_headless_chromium(tmp_path: Path) -> None:
                 assert exported["config"]["temperature"] == 0.0
                 assert len(exported["results"]) == 3
 
+                with page.expect_download() as csv_dl_info:
+                    page.click("#btn-export-csv")
+                csv_dl = csv_dl_info.value
+                assert csv_dl.suggested_filename.endswith(".csv")
+                csv_file = tmp_path / csv_dl.suggested_filename
+                csv_dl.save_as(str(csv_file))
+                csv_bytes = csv_file.read_bytes()
+                assert csv_bytes.startswith(b"\xef\xbb\xbf")
+                csv_text = csv_bytes.decode("utf-8-sig")
+                assert "llama3.2:latest" in csv_text
+
+                # Verify live loopback Host-header DNS rebinding rejection (403)
+                evil_resp = httpx.get(f"{base_url}/api/health", headers={"Host": "evil.example:8765"}, timeout=2.0)
+                assert evil_resp.status_code == 403
+
                 # Delete run #2 from history, then delete active run #1
                 second_history_row = page.locator("#history-list .history-item", has_text="Second Quick Run")
                 second_history_row.locator("button", has_text="Del").click()
@@ -328,6 +344,7 @@ def test_ui_end_to_end_headless_chromium(tmp_path: Path) -> None:
                 )
                 assert page.locator("#btn-export-md").is_disabled()
                 assert page.locator("#btn-export-json").is_disabled()
+                assert page.locator("#btn-export-csv").is_disabled()
 
                 # 8. Delete an endpoint via UI and verify manual + chip targets for that endpoint are pruned
                 ollama_card.locator("button", has_text="Del").click()
