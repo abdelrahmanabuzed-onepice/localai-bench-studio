@@ -10,7 +10,7 @@ import re
 import socket
 import stat
 import tempfile
-from typing import Any, Match, Union
+from typing import Any, Match, Optional, Union
 from urllib.parse import urlsplit, urlunsplit
 
 REDACTED_IP = "[REDACTED-IP]"
